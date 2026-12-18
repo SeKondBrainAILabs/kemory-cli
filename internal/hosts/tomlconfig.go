@@ -87,6 +87,10 @@ func removeTOMLEntries(path string, names []string) (string, error) {
 	for _, n := range names {
 		text = cutTables(text, n)
 	}
+	// No known input reaches this check: cutTables removes whole sections, from
+	// one table header to the next, counting only headers at bracket depth 0
+	// outside strings and comments, and keeps only blank and # lines. What is
+	// left of a file that decoded is still valid TOML. It stays as a defence.
 	after := map[string]any{}
 	if _, err := toml.Decode(text, &after); err != nil {
 		return "", invalid(path, "could not be edited safely")
