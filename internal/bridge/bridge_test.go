@@ -39,7 +39,7 @@ type upstream struct {
 	// {"is_home_cell": true}. cellCalls records each such request's headers.
 	cellBody  string
 	cellCalls []http.Header
-	reply    func(method string, params json.RawMessage, h http.Header) (int, string)
+	reply     func(method string, params json.RawMessage, h http.Header) (int, string)
 }
 
 type upstreamCall struct {
