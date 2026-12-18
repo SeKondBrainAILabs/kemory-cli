@@ -577,3 +577,102 @@ func TestRedactRejectedBasicMatchDoesNotHideALaterHeader(t *testing.T) {
 		})
 	}
 }
+
+// The task's own failing case: the value after an upper-case name with a
+// suffix must not survive.
+func TestRedactRemovesSuffixedNameValues(t *testing.T) {
+	for _, in := range []string{"DB_PASSWORD_PROD=" + "hunter2hunter2", "SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3"} {
+		if got := Redact(in); got == in {
+			t.Errorf("Redact(%q) = %q, want the value redacted", in, got)
+		}
+	}
+}
+
+func TestRedactSuffixedNamesExactOutput(t *testing.T) {
+	const v = "abcdef" + "123456"
+	cases := []struct{ in, want string }{
+		{"DB_PASSWORD_PROD=" + "hunter2hunter2", "DB_[REDACTED]"},
+		{"SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3", "[REDACTED]"},
+		{"export GITHUB_TOKEN_RO=" + "ghxabc123abc123abc123", "export GITHUB_[REDACTED]"},
+		{"DB_PASSWORD_PROD=" + "12345678", "DB_[REDACTED]"},
+		{"GITHUB_TOKEN_READ_ONLY_FOR_CI=" + v, "GITHUB_[REDACTED]"},
+		{"STRIPE_API_KEY_LIVE_EU_WEST_1=" + v, "STRIPE_[REDACTED]"},
+		{"DB_PASSWORD2_PROD=" + v, "DB_[REDACTED]"},
+		{"JWT_SECRET_SIGNING_KEY_X=" + v, "JWT_[REDACTED]"},
+		{"DB_PASSWORD_PROD: " + `"longpassword"`, "DB_[REDACTED]"},
+		{`{"DB_PASSWORD_PROD":"` + `longpassword"}`, `{"DB_[REDACTED]}`},
+		{`{\"DB_PASSWORD_PROD\":\"` + `longpassword\"}`, `{\"DB_[REDACTED]}`},
+		{"DB_PASSWORD_PROD => " + "'Tr0ub4dor-and-3'", "DB_[REDACTED]"},
+		{"API_TOKEN_V2=" + v + " password=" + "hunter22x", "[REDACTED] [REDACTED]"},
+	}
+	// A bare keyword with a one-part suffix is redacted whole: no keyword
+	// prefix is left behind.
+	for _, name := range []string{
+		"API_KEY_X", "APIKEY_X", "API_TOKEN_X", "ACCESS_TOKEN_X", "AUTH_TOKEN_X", "TOKEN_X",
+		"SECRET_X", "PRIVATE_KEY_X", "ACCESS_KEY_X", "ACCOUNT_KEY_X", "PASSWORD_X", "PASSWD_X",
+		"PWD_X", "PASSWORD2", "TOKEN_A_B_C_D_E_F",
+	} {
+		cases = append(cases, struct{ in, want string }{name + "=" + "valueabc123", "[REDACTED]"})
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// A suffixed match must not swallow the assignment after it.
+func TestRedactSuffixedNameDoesNotHideTheAssignmentAfterIt(t *testing.T) {
+	in := "TOKEN_COUNT=123456 API_TOKEN_X=" + "abcdef123456"
+	if got, want := Redact(in), "TOKEN_COUNT=123456 [REDACTED]"; got != want {
+		t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+	}
+}
+
+// A TOKEN name keeps a value of 1-64 digits. Where the value starts right
+// after a backslash or '>', the plugin's regexp backtracks and takes that
+// character into the value, so the digits are redacted.
+func TestRedactSuffixedTokenDigitRule(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"TOKEN_COUNT=" + strings.Repeat("1", 65), "[REDACTED]"},
+		{`TOKEN_COUNT="123456"`, "[REDACTED]"},
+		{"SECRET_TOKEN_COUNT=123456", "[REDACTED]"},
+		{`TOKEN_X=\123456`, "[REDACTED]"},
+		{"TOKEN_COUNT=>123456", "[REDACTED]"},
+		{"TOKEN_COUNT:>123456", "[REDACTED]"},
+		{"API_TOKEN_X=>123456789", "[REDACTED]"},
+		{"TOKEN_COUNT=123456 API_TOKEN_X=" + "abcdef123456", "TOKEN_COUNT=123456 [REDACTED]"},
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestRedactKeepsSuffixedCountsAndLimits(t *testing.T) {
+	for _, in := range []string{
+		"TOKEN_COUNT=123456",
+		"TOKEN2_COUNT=123456",
+		"MAX_TOKEN_LIMIT=4096000",
+		"TOKEN_COUNT=" + strings.Repeat("9", 64),
+		"TOKEN_COUNT => 123456",
+		"TOKEN_COUNT=> 123456",
+		"token_count: 123456",
+		"SECRET_ROTATION_DAYS=90",
+		"PASSWORD_MIN_LENGTH=12",
+		"TOKEN_A_B_C_D_E_F_G=" + "valueabc123",
+		"db_password_prod=" + "hunter2",
+		// Every rejected match restarts one character later: a retry that
+		// does not advance hangs here.
+		strings.Repeat("TOKEN_COUNT=123456 ", 50),
+	} {
+		if got := Redact(in); got != in {
+			t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
