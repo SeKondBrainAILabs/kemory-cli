@@ -228,8 +228,8 @@ the commands the hooks call.
 
 | Command | Hook event | Does |
 |---|---|---|
-| `kemory hook session-start --agent <agent>` | session start | Prints your namespace summaries from Kemory, led by a short instruction on using it, in the shape the agent injects. `--agent` is `claude-code`, `codex`, `copilot`, `gemini-cli`, `cursor`, `opencode`, or `text` for plain output. |
-| `kemory hook capture --agent <agent>` | after each turn, before compaction, session end | Reads the transcript the agent's payload names (or `--transcript`) and saves your prompts that are not stored yet as one memory. After a turn it waits until there are 3 new prompts; at compaction and session end it saves whatever is pending. Prints nothing. |
+| `kemory hook session-start --agent <agent>` | session start | Prints your namespace summaries from Kemory, led by a short instruction on using it, in the shape the agent injects. `--agent` is `claude-code`, `codex`, `copilot`, `gemini-cli`, `cursor`, `droid`, `grok`, `opencode`, or `text` for plain output. |
+| `kemory hook capture --agent <agent>` | after each turn, before compaction, session end | Takes the same `--agent` values. Reads the transcript the agent's payload names (or `--transcript`) and saves your prompts that are not stored yet as one memory. After a turn it waits until there are 3 new prompts; at compaction and session end it saves whatever is pending. Prints nothing. |
 
 Neither can hold up the agent: any error is silent, the exit status is always
 0, and each gives up after `KEMORY_HOOK_TIMEOUT` seconds (default 2).
