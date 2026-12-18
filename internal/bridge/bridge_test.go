@@ -754,7 +754,7 @@ func TestStartupDiscoveryAsksOnlyOncePerProcess(t *testing.T) {
 	routeHosts(t, hostRouter{"api.kemory.s9n.ai": zurich, "api.kemory.in.sekondbrain.ai": mumbai})
 	saveOrgCreds(t, zurichURL, "org-9", "org-9")
 
-	session(t, listReq, callReq)
+	session(t, initReq, listReq, callReq)
 
 	if n := len(zurich.cellRequests()); n != 1 {
 		t.Fatalf("zurich cell asked %d times, want 1", n)
