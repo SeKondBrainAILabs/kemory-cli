@@ -319,6 +319,10 @@ func writeJSONCEntry(path, key, name string, entry any) error {
 		}
 	}
 
+	// No known input makes this decode fail: the splice either inserts a member
+	// right after an opening brace, starting on a new line, or replaces one
+	// value whose bounds the scanner found, and neither breaks text that
+	// decoded. It stays as a defence.
 	// Prove that only the entry changed.
 	after, err := decodeJSONC(text)
 	if err != nil {

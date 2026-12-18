@@ -41,6 +41,28 @@ func fakeRepo(t *testing.T, remote string, ghErr error) (root string, secrets ma
 // fakeAgents serves the agents API, by method and path, recording each call.
 func fakeAgents(t *testing.T, list string) (*httptest.Server, *[]string) {
 	t.Helper()
+	return fakeAgentsFailing(t, list, nil)
+}
+
+// fakeAgentsFailing is fakeAgents, except that a route named in status answers
+// that status with a small JSON error. The routes are "list", "create",
+// "rotate" and "approve".
+func fakeAgentsFailing(t *testing.T, list string, status map[string]int) (*httptest.Server, *[]string) {
+	t.Helper()
+	failing := func(w http.ResponseWriter, route string) bool {
+		code, ok := status[route]
+		if !ok {
+			return false
+		}
+		// The detail is a string: an object with a code would read as a residency refusal.
+		detail := "boom"
+		if code == http.StatusForbidden {
+			detail = "not allowed"
+		}
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, `{"detail":"`+detail+`"}`)
+		return true
+	}
 	var mu sync.Mutex
 	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,13 +75,24 @@ func fakeAgents(t *testing.T, list string) (*httptest.Server, *[]string) {
 		case r.Header.Get("Authorization") != "Bearer at":
 			w.WriteHeader(http.StatusUnauthorized)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/agents":
-			_, _ = io.WriteString(w, list)
+			if !failing(w, "list") {
+				_, _ = io.WriteString(w, list)
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/agents":
+			if failing(w, "create") {
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"agent_id": "ag-new", "api_key": "kemory_new", "status": "pending_approval"}`)
 		case strings.HasSuffix(r.URL.Path, "/rotate-key"):
+			if failing(w, "rotate") {
+				return
+			}
 			_, _ = io.WriteString(w, `{"agent_id": "`+agentID+`", "api_key": "kemory_rotated", "status": "active"}`)
 		case strings.HasSuffix(r.URL.Path, "/approve"):
+			if failing(w, "approve") {
+				return
+			}
 			_, _ = io.WriteString(w, `{"status": "active"}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -141,6 +174,84 @@ func TestConnectCopilotCloudPrintsTheKeyWhenGhCannotStoreIt(t *testing.T) {
 	code, out, errOut := run(t, "connect", "copilot-cloud")
 	if code != 0 || !strings.Contains(out, "api_key : kemory_new") || !strings.Contains(errOut, "gh not found") {
 		t.Fatalf("got %d\n%s\n%s", code, out, errOut)
+	}
+}
+
+func TestConnectCopilotCloudReportsAFailedAgentList(t *testing.T) {
+	setHome(t)
+	_, secrets := fakeRepo(t, "git@github.com:acme/widgets.git", nil)
+	srv, calls := fakeAgentsFailing(t, `[]`, map[string]int{"list": http.StatusInternalServerError})
+	t.Setenv("KEMORY_URL", srv.URL)
+
+	code, out, errOut := run(t, "connect", "copilot-cloud")
+	if code != exits.Failure || !strings.Contains(errOut, "GET /api/v1/agents failed: 500") {
+		t.Fatalf("got %d\n%s\n%s", code, out, errOut)
+	}
+	if got := strings.Join(*calls, "\n"); strings.Contains(got, "POST ") {
+		t.Fatalf("a failed list makes no key; calls:\n%s", got)
+	}
+	if len(secrets) != 0 {
+		t.Fatalf("secrets: %v", secrets)
+	}
+}
+
+func TestConnectCopilotCloudReportsARefusedKeyCreation(t *testing.T) {
+	setHome(t)
+	_, secrets := fakeRepo(t, "git@github.com:acme/widgets.git", nil)
+	srv, calls := fakeAgentsFailing(t, `[]`, map[string]int{"create": http.StatusForbidden})
+	t.Setenv("KEMORY_URL", srv.URL)
+
+	code, out, errOut := run(t, "connect", "copilot-cloud")
+	if code != exits.Forbidden || !strings.Contains(errOut, "Key creation failed: 403") {
+		t.Fatalf("got %d\n%s\n%s", code, out, errOut)
+	}
+	if got := strings.Join(*calls, "\n"); strings.Contains(got, "/approve") {
+		t.Fatalf("a refused key is not approved; calls:\n%s", got)
+	}
+	if len(secrets) != 0 {
+		t.Fatalf("secrets: %v", secrets)
+	}
+}
+
+func TestConnectCopilotCloudReportsAFailedKeyRotation(t *testing.T) {
+	setHome(t)
+	_, secrets := fakeRepo(t, "https://github.com/acme/widgets", nil)
+	srv, calls := fakeAgentsFailing(t, `[{"agent_id": "`+agentID+`", "agent_name": "copilot-cloud acme/widgets"}]`,
+		map[string]int{"rotate": http.StatusInternalServerError})
+	t.Setenv("KEMORY_URL", srv.URL)
+
+	code, out, errOut := run(t, "connect", "copilot-cloud")
+	if code != exits.Failure || !strings.Contains(errOut, "Key creation failed: 500") {
+		t.Fatalf("got %d\n%s\n%s", code, out, errOut)
+	}
+	got := strings.Join(*calls, "\n")
+	if !strings.Contains(got, "/rotate-key") || strings.Contains(got, "POST /api/v1/agents ") || strings.Contains(got, "/approve") {
+		t.Fatalf("a failed rotation neither creates nor approves; calls:\n%s", got)
+	}
+	if len(secrets) != 0 {
+		t.Fatalf("secrets: %v", secrets)
+	}
+}
+
+func TestConnectCopilotCloudReportsAFailedApprovalOfANewKey(t *testing.T) {
+	setHome(t)
+	_, secrets := fakeRepo(t, "git@github.com:acme/widgets.git", nil)
+	srv, calls := fakeAgentsFailing(t, `[]`, map[string]int{"approve": http.StatusInternalServerError})
+	t.Setenv("KEMORY_URL", srv.URL)
+
+	code, out, errOut := run(t, "connect", "copilot-cloud")
+	if code != exits.Failure || !strings.Contains(errOut, "Approval failed: 500") {
+		t.Fatalf("got %d\n%s\n%s", code, out, errOut)
+	}
+	got := strings.Join(*calls, "\n")
+	if !strings.Contains(got, "POST /api/v1/agents ") || !strings.Contains(got, "POST /api/v1/agents/ag-new/approve") {
+		t.Fatalf("calls:\n%s", got)
+	}
+	if len(secrets) != 0 {
+		t.Fatalf("secrets: %v", secrets)
+	}
+	if strings.Contains(out, "kemory_new") || strings.Contains(errOut, "kemory_new") {
+		t.Fatalf("an unapproved key is never printed\n%s\n%s", out, errOut)
 	}
 }
 

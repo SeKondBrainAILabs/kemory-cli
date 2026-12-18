@@ -38,6 +38,9 @@ var HTTPClient = &http.Client{
 // Sleep is the poll delay. Overridable in tests.
 var Sleep = time.Sleep
 
+// Now is the clock the device-flow deadline reads. Overridable in tests.
+var Now = time.Now
+
 // FlowError is a device-flow or refresh failure.
 type FlowError struct{ Message string }
 
@@ -163,9 +166,9 @@ func RequestDeviceCode(issuer, clientID, challenge string) (*DeviceCode, error) 
 
 // PollForToken blocks until the user approves or the device code expires.
 func PollForToken(issuer, clientID string, dc *DeviceCode, verifier string) (*Token, error) {
-	deadline := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
+	deadline := Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
 	interval := time.Duration(dc.Interval) * time.Second
-	for time.Now().Before(deadline) {
+	for Now().Before(deadline) {
 		form := url.Values{
 			"client_id":   {clientID},
 			"device_code": {dc.DeviceCode},
@@ -182,6 +185,9 @@ func PollForToken(issuer, clientID string, dc *DeviceCode, verifier string) (*To
 			var tok Token
 			if err := json.Unmarshal(body, &tok); err != nil {
 				return nil, &FlowError{Message: fmt.Sprintf("token response is not JSON: %v", err)}
+			}
+			if tok.AccessToken == "" {
+				return nil, &FlowError{Message: "token response has no access_token"}
 			}
 			return &tok, nil
 		}
@@ -298,8 +304,8 @@ func Refresh(creds *config.Credentials) error {
 	if err := checkRedirect("refresh failed", resp); err != nil {
 		return err
 	}
-	if resp.StatusCode >= http.StatusInternalServerError {
-		// The issuer is failing, not rejecting the token; logging in cannot help.
+	if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
+		// The issuer is failing or throttling, not rejecting the token; logging in cannot help.
 		return exits.New(fmt.Sprintf("%s returned %d on token refresh. Try again later.", creds.Issuer, resp.StatusCode), exits.Network)
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -308,6 +314,9 @@ func Refresh(creds *config.Credentials) error {
 	var tok Token
 	if err := json.Unmarshal(body, &tok); err != nil {
 		return &FlowError{Message: fmt.Sprintf("refresh response is not JSON: %v", err)}
+	}
+	if tok.AccessToken == "" {
+		return &FlowError{Message: "refresh response has no access_token. Run `kemory login`."}
 	}
 	creds.AccessToken = tok.AccessToken
 	if tok.RefreshToken != "" {
@@ -322,7 +331,7 @@ func Refresh(creds *config.Credentials) error {
 // the user must log in: no file, or the issuer rejected the refresh token and
 // the file holds no newer session. A rejected refresh re-reads the file for
 // about a second and uses a newer, unexpired session another process has
-// saved meanwhile. A RedirectError, an unreachable issuer or a 5xx reply is
+// saved meanwhile. A RedirectError, an unreachable issuer, a 429 or a 5xx reply is
 // returned as an error, because logging in cannot fix either.
 func ValidCredentials(env string, force bool) (*config.Credentials, error) {
 	creds, err := config.LoadCredentials(env)

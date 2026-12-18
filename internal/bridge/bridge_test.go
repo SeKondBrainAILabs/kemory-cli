@@ -35,7 +35,11 @@ type upstream struct {
 	// meStatus is the status GET /api/v1/me answers; 0 keeps the default 404.
 	meStatus int
 	meCalls  []http.Header
-	reply    func(method string, params json.RawMessage, h http.Header) (int, string)
+	// cellBody is the body /api/v1/residency/cell answers; empty keeps
+	// {"is_home_cell": true}. cellCalls records each such request's headers.
+	cellBody  string
+	cellCalls []http.Header
+	reply     func(method string, params json.RawMessage, h http.Header) (int, string)
 }
 
 type upstreamCall struct {
@@ -48,7 +52,14 @@ func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/mcp/v1":
 	case "/api/v1/residency/cell":
-		w.Write([]byte(`{"is_home_cell": true}`))
+		u.mu.Lock()
+		u.cellCalls = append(u.cellCalls, r.Header.Clone())
+		body := u.cellBody
+		u.mu.Unlock()
+		if body == "" {
+			body = `{"is_home_cell": true}`
+		}
+		w.Write([]byte(body))
 		return
 	case "/api/v1/me":
 		u.mu.Lock()
@@ -100,6 +111,12 @@ func (u *upstream) meRequests() []http.Header {
 	return append([]http.Header(nil), u.meCalls...)
 }
 
+func (u *upstream) cellRequests() []http.Header {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]http.Header(nil), u.cellCalls...)
+}
+
 func ok(result string) (int, string) {
 	return 200, `{"jsonrpc": "2.0", "id": 1, "result": ` + result + `}`
 }
@@ -139,6 +156,20 @@ func saveCreds(t *testing.T, kemoryURL, issuer string, expiresIn time.Duration) 
 	c := &config.Credentials{
 		AccessToken: "at", RefreshToken: "rt", ExpiresAt: float64(time.Now().Add(expiresIn).Unix()),
 		Issuer: issuer, ClientID: "kemory-cli", KemoryURL: kemoryURL, Env: "prod", ActiveOrgID: "org-9",
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// saveOrgCreds is saveCreds with the token's org set, so startup discovery is
+// not skipped; activeOrg differs from tokenOrg when another org is selected.
+func saveOrgCreds(t *testing.T, kemoryURL, tokenOrg, activeOrg string) {
+	t.Helper()
+	c := &config.Credentials{
+		AccessToken: "at", RefreshToken: "rt", ExpiresAt: float64(time.Now().Add(time.Hour).Unix()),
+		Issuer: "https://unused.invalid", ClientID: "kemory-cli", KemoryURL: kemoryURL, Env: "prod",
+		OrgID: tokenOrg, ActiveOrgID: activeOrg,
 	}
 	if err := c.Save(); err != nil {
 		t.Fatal(err)
@@ -627,5 +658,154 @@ func TestAnswersMeIsFalseForAHostThatIsNotAURL(t *testing.T) {
 	// transport is involved.
 	if (&Bridge{}).answersMe("http://bad\x7fhost", http.Header{}) {
 		t.Fatal("answersMe reported true for an unparsable host")
+	}
+}
+
+func TestCompletionAndResourceTemplatesResultsAreRelayed(t *testing.T) {
+	setup(t)
+	up, srv := newUpstream(t, func(method string, p json.RawMessage, h http.Header) (int, string) {
+		switch method {
+		case "completion/complete":
+			return ok(`{"completion": {"values": ["alpha", "beta"], "hasMore": true}}`)
+		case "resources/templates/list":
+			return ok(`{"resourceTemplates": [{"uriTemplate": "kemory://memory/{id}", "name": "memory"}]}`)
+		}
+		return defaultReply(method, p, h)
+	})
+	saveCreds(t, srv.URL, "https://unused.invalid", time.Hour)
+	resp := session(t, initReq,
+		`{"jsonrpc": "2.0", "id": 2, "method": "completion/complete", "params": {"ref": {"type": "ref/prompt", "name": "enhance"}, "argument": {"name": "q", "value": "a"}}}`,
+		`{"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list"}`)
+
+	c := result(t, resp["2"])["completion"].(map[string]any)
+	if v := c["values"].([]any); len(v) != 2 || v[0] != "alpha" || v[1] != "beta" || c["hasMore"] != true {
+		t.Fatalf("completion not relayed: %v", c)
+	}
+	tpl := result(t, resp["3"])["resourceTemplates"].([]any)
+	if len(tpl) != 1 || tpl[0].(map[string]any)["uriTemplate"] != "kemory://memory/{id}" {
+		t.Fatalf("templates not relayed: %v", tpl)
+	}
+	calls := up.callsTo("completion/complete")
+	if len(calls) != 1 || !strings.Contains(string(calls[0].Params), `"value":"a"`) {
+		t.Fatalf("params not forwarded: %v", calls)
+	}
+}
+
+func TestAnUpstreamReplyThatIsNotJSONBecomesAJSONRPCError(t *testing.T) {
+	setup(t)
+	_, srv := newUpstream(t, func(method string, p json.RawMessage, h http.Header) (int, string) {
+		if method == "prompts/get" {
+			return 200, "<html>gateway page</html>"
+		}
+		return defaultReply(method, p, h)
+	})
+	saveCreds(t, srv.URL, "https://unused.invalid", time.Hour)
+	// session fails on any stdout line that is not a JSON-RPC message.
+	resp := session(t, initReq, `{"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "x"}}`)
+	if len(resp) != 2 {
+		t.Fatalf("expected exactly the initialize and error replies: %v", resp)
+	}
+	e, ok := resp["2"]["error"].(map[string]any)
+	if !ok || !strings.Contains(e["message"].(string), "upstream returned invalid JSON") {
+		t.Fatalf("want an invalid JSON error, got %v", resp["2"])
+	}
+}
+
+const (
+	callReq = `{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "x"}}`
+	listReq = `{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}`
+)
+
+func awayFromZurich() string {
+	return `{"is_home_cell": false, "cell_hosts": {"api": "` + mumbaiURL + `"}}`
+}
+
+func TestStartupDiscoveryMovesTheFirstCallToTheHomeCellAndSavesIt(t *testing.T) {
+	setup(t)
+	zurich := &upstream{reply: defaultReply, cellBody: awayFromZurich()}
+	mumbai := &upstream{reply: defaultReply}
+	routeHosts(t, hostRouter{"api.kemory.s9n.ai": zurich, "api.kemory.in.sekondbrain.ai": mumbai})
+	saveOrgCreds(t, zurichURL, "org-9", "org-9")
+
+	resp := session(t, callReq)
+
+	if got := result(t, resp["3"])["structuredContent"]; got == nil {
+		t.Fatalf("no tool result: %v", resp["3"])
+	}
+	if len(mumbai.callsTo("tools/call")) != 1 || len(zurich.callsTo("tools/call")) != 0 {
+		t.Fatalf("tools/call: mumbai %d, zurich %d; want 1 and 0", len(mumbai.callsTo("tools/call")), len(zurich.callsTo("tools/call")))
+	}
+	if got := savedURL(t); got != mumbaiURL {
+		t.Fatalf("saved kemory_url = %s, want %s", got, mumbaiURL)
+	}
+	asked := zurich.cellRequests()
+	if len(asked) != 1 {
+		t.Fatalf("zurich cell asked %d times, want 1", len(asked))
+	}
+	if got := asked[0].Get("Authorization"); got != "Bearer at" {
+		t.Fatalf("cell request Authorization = %q", got)
+	}
+}
+
+func TestStartupDiscoveryAsksOnlyOncePerProcess(t *testing.T) {
+	setup(t)
+	zurich := &upstream{reply: defaultReply, cellBody: awayFromZurich()}
+	mumbai := &upstream{reply: defaultReply}
+	routeHosts(t, hostRouter{"api.kemory.s9n.ai": zurich, "api.kemory.in.sekondbrain.ai": mumbai})
+	saveOrgCreds(t, zurichURL, "org-9", "org-9")
+
+	session(t, initReq, listReq, callReq)
+
+	if n := len(zurich.cellRequests()); n != 1 {
+		t.Fatalf("zurich cell asked %d times, want 1", n)
+	}
+	if n := len(mumbai.cellRequests()); n != 0 {
+		t.Fatalf("mumbai cell asked %d times, want 0", n)
+	}
+	if len(mumbai.callsTo("tools/list")) != 1 || len(mumbai.callsTo("tools/call")) != 1 ||
+		len(zurich.callsTo("tools/list")) != 0 || len(zurich.callsTo("tools/call")) != 0 {
+		t.Fatal("want both MCP calls on mumbai and none on zurich")
+	}
+}
+
+func TestStartupDiscoveryLeavesKemoryURLUnchanged(t *testing.T) {
+	tests := []struct {
+		name      string
+		cellBody  string
+		tokenOrg  string
+		kemoryURL string // KEMORY_URL, when set
+		wantAsked int
+	}{
+		{"the cached cell is home", `{"is_home_cell": true, "cell_hosts": {"api": "` + mumbaiURL + `"}}`, "org-9", "", 1},
+		{"the answer names a host off the allowlist", `{"is_home_cell": false, "cell_hosts": {"api": "https://api.kemory.example.test"}}`, "org-9", "", 1},
+		{"another org is selected", awayFromZurich(), "org-1", "", 0},
+		{"KEMORY_URL is set", awayFromZurich(), "org-9", zurichURL, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			if tc.kemoryURL != "" {
+				t.Setenv("KEMORY_URL", tc.kemoryURL)
+			}
+			zurich := &upstream{reply: defaultReply, cellBody: tc.cellBody}
+			mumbai := &upstream{reply: defaultReply}
+			routeHosts(t, hostRouter{"api.kemory.s9n.ai": zurich, "api.kemory.in.sekondbrain.ai": mumbai})
+			saveOrgCreds(t, zurichURL, tc.tokenOrg, "org-9")
+
+			resp := session(t, callReq)
+
+			if result(t, resp["3"])["structuredContent"] == nil {
+				t.Fatalf("no tool result: %v", resp["3"])
+			}
+			if n := len(zurich.cellRequests()); n != tc.wantAsked {
+				t.Fatalf("zurich cell asked %d times, want %d", n, tc.wantAsked)
+			}
+			if len(zurich.callsTo("tools/call")) != 1 || len(mumbai.callsTo("tools/call")) != 0 {
+				t.Fatalf("tools/call: zurich %d, mumbai %d; want 1 and 0", len(zurich.callsTo("tools/call")), len(mumbai.callsTo("tools/call")))
+			}
+			if got := savedURL(t); got != zurichURL {
+				t.Fatalf("saved kemory_url = %s, want %s", got, zurichURL)
+			}
+		})
 	}
 }

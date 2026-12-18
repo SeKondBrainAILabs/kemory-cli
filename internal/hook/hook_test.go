@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestRedactKeepsProseAndRemovesCredentials(t *testing.T) {
@@ -198,6 +199,71 @@ func TestPlanReadsThePluginsOldMarker(t *testing.T) {
 	}
 	if Plan(Event{SessionID: "s", Name: "SessionEnd"}, []string{"a"}, "codex") == nil {
 		t.Fatal("a bare-digest marker counts as no turns stored")
+	}
+}
+
+func isolateCapture(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, k := range []string{"KEMORY_CAPTURE_MIN_NEW_TURNS", "KEMORY_CAPTURE_MAX_TURNS", "KEMORY_CAPTURE_NAMESPACE", "KEMORY_CAPTURE_VISIBILITY"} {
+		t.Setenv(k, "")
+	}
+	return home
+}
+
+func TestPlanCutsTheRedactedBodyTo8000Runes(t *testing.T) {
+	isolateCapture(t)
+	// The body is "- " + turn, so the token starts at body rune 7985 and its
+	// raw form runs past the cut at 8000; its marker ends at 7995.
+	turn := strings.Repeat("é", 7983) + "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345" + " " + strings.Repeat("日", 500)
+	c := Plan(Event{SessionID: "cap", Name: "SessionEnd", Cwd: "/w"}, []string{turn}, "codex")
+	if c == nil {
+		t.Fatal("a long turn must be stored")
+	}
+	content, _ := c.Body["content"].(string)
+	_, body, ok := strings.Cut(content, "cwd: /w\n\n")
+	if !ok {
+		t.Fatalf("no cwd header in:\n%.200s", content)
+	}
+	if !utf8.ValidString(body) {
+		t.Fatal("the cut must not split a multi-byte character")
+	}
+	if n := utf8.RuneCountInString(body); n != 8000 {
+		t.Fatalf("body is %d runes, want 8000", n)
+	}
+	if strings.Contains(body, "ghp_") {
+		t.Fatal("a token on the cut point must be redacted before the cut")
+	}
+	if !strings.HasSuffix(body, "[REDACTED] 日日日日") {
+		t.Fatalf("body ends %q", body[len(body)-40:])
+	}
+}
+
+func TestPlanSkipsADigestAlreadyStored(t *testing.T) {
+	home := isolateCapture(t)
+	e := Event{SessionID: "d", Name: "SessionEnd", Cwd: "/w"}
+	c := Plan(e, []string{"a"}, "codex")
+	if c == nil {
+		t.Fatal("a first capture must be stored")
+	}
+	dir := filepath.Join(home, ".kemory", ".captured")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(map[string]any{"digest": c.nextState.Digest, "captured_turns": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "d"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if Plan(e, []string{"a"}, "codex") != nil {
+		t.Fatal("a digest already stored must not be stored again")
+	}
+	if Plan(e, []string{"b"}, "codex") == nil {
+		t.Fatal("a different digest must still be stored")
 	}
 }
 

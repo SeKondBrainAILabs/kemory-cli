@@ -6,10 +6,10 @@ import (
 )
 
 // The tables below carry the redaction cases of the Kemory plugin's test suite
-// (test/test_hooks.py in kemory-plugin at commit d7f8e2da), so a change to one
-// copy of the patterns that the other does not follow fails here. Credential
-// shaped values are built by concatenation, so the source holds no complete
-// key literal.
+// (test/test_hooks.py in kemory-plugin at commit d7f8e2da, plus the BEARER
+// cases from commit 9751203c), so a change to one copy of the patterns that
+// the other does not follow fails here. Credential shaped values are built by
+// concatenation, so the source holds no complete key literal.
 
 // wantRedacted fails unless in comes back with a placeholder and none of the
 // fragments that must be gone.
@@ -154,6 +154,27 @@ func TestRedactKeepsProse(t *testing.T) {
 		"the Stripe sk_live_ key goes in the vault",
 		"task_test_" + "abcdefghijklmnopqrstuvwxyz",
 		"RK_LIVE_" + "RESTRICTEDKEYFORWEBHOOKS",
+		"bearer tokens expire after an hour",
+		// The Basic scheme as a word, a placeholder or code that builds the
+		// header: no credential follows.
+		"use Basic auth over HTTPS only",
+		"the basic authorization flow is deprecated",
+		"Authorization: Basic or Bearer?",
+		"Authorization: Basic $CREDS",
+		"authentication, authorization, basic accounting",
+		"Authorization: Basic\nSomething happened here",
+		"Authorization: Basic <credentials>",
+		`headers={"Authorization": f"Basic {token}"}`,
+		`req.Header.Set("Authorization", "Basic "+creds)`,
+		"The Authorization: Basic header contains the user",
+		"Authorization: Basic authentication is weak",
+		"Authorization: Basic Authentication is weak",
+		"Authorization: Basic YOUR_CREDENTIALS_HERE",
+		// A letter right before the name makes it part of another word. U+017F
+		// and U+212A count as letters for Python's case-insensitive [a-z].
+		"xauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
+		"\u017fauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
+		"\u212aauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
 	} {
 		t.Run(in, func(t *testing.T) {
 			if got := Redact(in); got != in {
@@ -209,6 +230,53 @@ func TestRedactDashedSkNameDoesNotHideTheSecretAfterIt(t *testing.T) {
 func TestRedactVendorKeyDoesNotHideTheSecretAfterIt(t *testing.T) {
 	wantRedacted(t, "glpat-"+strings.Repeat("x", 20)+"-password="+"hunter2hunter2",
 		"hunter2hunter2", strings.Repeat("x", 20))
+}
+
+// A bearer token is RFC 6750's b64token: letters, digits and - . _ ~ + /,
+// then optional '=' padding. Base64-encoded opaque tokens use '+', '/' and
+// '='. Redact must hide the whole token, not stop at the first '+' or '/'
+// and leave the rest of the credential in the stored text.
+func TestRedactHidesTheWholeBearerToken(t *testing.T) {
+	for _, token := range []string{
+		"abcdEFGH/ijklMNOPqrstUVWXyz012345==",
+		"abcdEFGH+ijklMNOPqrstUVWXyz012345",
+		"abcdEFGH~ijklMNOPqrstUVWXyz012345",
+	} {
+		t.Run(token, func(t *testing.T) {
+			in := "curl -H 'Authorization: Bearer " + token + "' https://api.example.com"
+			got := Redact(in)
+			if strings.Contains(got, "ijklMNOP") {
+				t.Errorf("Redact(%q) = %q, part of the token is left", in, got)
+			}
+		})
+	}
+}
+
+// Every character of the b64token alphabet must be part of the match, early
+// in the token and late in it.
+func TestRedactHidesEachBearerTokenCharacter(t *testing.T) {
+	base := "Ab3dEf6hIj" + "KlMn0pQr5tUv"
+	for _, ch := range "+/~=-._" {
+		for _, p := range []int{2, 12} {
+			token := base[:p] + string(ch) + base[p+1:]
+			t.Run(token, func(t *testing.T) {
+				wantRedacted(t, "Authorization: Bearer "+token, token[len(token)-10:])
+			})
+		}
+	}
+}
+
+// A bearer token's '/' and '=' must not let it win the leftmost match over a
+// keyword assignment right after it and leave that value in the text.
+func TestRedactBearerTokenDoesNotHideTheSecretAfterIt(t *testing.T) {
+	for _, c := range []struct{ in, gone string }{
+		{"Bearer abcdefgh/" + "token=se:" + "cretvalue", "cretvalue"},
+		{"Bearer abcdefgh/" + "secret=ab:" + "cdefghijkl", "cdefghijkl"},
+		{"Bearer " + "password=" + "abc:defghi", "defghi"},
+		{"Authorization: Bearer " + "abc/DEF+ghi/JKL" + "mnopqrstuv==", "JKLmnopqrstuv"},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantRedacted(t, c.in, c.gone) })
+	}
 }
 
 // Fake key material only: the repo is public.
@@ -316,6 +384,21 @@ func TestRedactRemovesWholePrivateKeyBlocks(t *testing.T) {
 	})
 }
 
+// The scan limit is written as a literal on purpose: the test above derives
+// its input from keyScanRunes, so it cannot notice the constant drifting from
+// the plugin's 16384.
+func TestRedactPrivateKeyScanWindowIsSixteenKiB(t *testing.T) {
+	begin, end := "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
+	within := begin + strings.Repeat(".", 16384) + end + " after"
+	if got, want := Redact(within), "[REDACTED] after"; got != want {
+		t.Errorf("END starting 16384 characters after BEGIN: got %d bytes, want the whole block redacted", len(got))
+	}
+	beyond := begin + strings.Repeat(".", 16385) + end + " after"
+	if got := Redact(beyond); !strings.Contains(got, end) {
+		t.Errorf("END starting 16385 characters after BEGIN: block was redacted whole, want the scan to stop at 16384")
+	}
+}
+
 func TestRedactKeepsPublicKeysAndCertificates(t *testing.T) {
 	for _, label := range []string{"PUBLIC KEY", "CERTIFICATE"} {
 		t.Run(label, func(t *testing.T) {
@@ -361,5 +444,235 @@ func TestRedactASCIIWordBoundaryRedactsMore(t *testing.T) {
 				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
+	}
+}
+
+func TestRedactRemovesWholeQuotedValue(t *testing.T) {
+	for _, in := range []string{
+		`{"password": "correct horse ` + `battery staple"}`,
+		`{'password': 'correct horse ` + `battery staple'}`,
+		`password = "correct horse ` + `battery staple" next`,
+	} {
+		got := Redact(in)
+		if strings.Contains(got, "horse") || strings.Contains(got, "battery staple") {
+			t.Errorf("Redact(%q) = %q, still holds part of the quoted password", in, got)
+		}
+	}
+}
+
+// HTTP Basic credentials are base64 of user:password, so they decode to a
+// plaintext password. Redact handles "Bearer <token>" but must not let the
+// Basic scheme through either: users paste curl commands into prompts, and
+// capture stores those prompts.
+func TestRedactRemovesHTTPBasicCredentials(t *testing.T) {
+	const cred = "ZGVwbG95OnMzY3JldFBhc3N3b3Jk" // deploy:s3cretPassword
+	for _, in := range []string{
+		"Authorization: Basic " + cred,
+		`curl -H "Authorization: Basic ` + cred + `" https://example.test/api`,
+		`{"Authorization": "Basic ` + cred + `"}`,
+	} {
+		if out := Redact(in); strings.Contains(out, cred) {
+			t.Errorf("Redact(%q) = %q, still holds the Basic credential", in, out)
+		}
+	}
+}
+
+// The header name and the scheme stay readable: only the credential goes.
+func TestRedactKeepsBasicAuthHeaderNameAndScheme(t *testing.T) {
+	const cred = "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk"
+	for _, c := range []struct{ in, want string }{
+		{"Authorization: Basic " + cred, "Authorization: Basic [REDACTED]"},
+		{`curl -H "Authorization: Basic ` + cred + `" https://example.test/api`, `curl -H "Authorization: Basic [REDACTED]" https://example.test/api`},
+		{`{"Authorization": "Basic ` + cred + `"}`, `{"Authorization": "Basic [REDACTED]"}`},
+	} {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// Each header name, scheme spelling and credential shape, in each way a
+// program writes a header, 600 lines in all. N is the header name, S the
+// scheme and C the credential.
+func TestRedactRemovesBasicCredentialInEveryHeaderForm(t *testing.T) {
+	forms := []string{
+		`N: S C`,
+		`N=S C`,
+		`N: "S C"`,
+		`{"N": "S C"}`,
+		`{\"N\": \"S C\"}`,
+		`conn.setRequestProperty("N", "S C")`,
+		`proxy_set_header N "S C";`,
+		`{'N' => 'S C'}`,
+		`headers['N'] = 'S C'`,
+		"curl -H 'N: S\tC' https://example.test/api",
+	}
+	names := []string{"Authorization", "Proxy-Authorization", "HTTP_AUTHORIZATION", "authorization", "AUTHORIZATION"}
+	schemes := []string{"Basic", "basic", "BASIC"}
+	creds := []string{
+		"ZGVwbG95OnMzY3JldFBhc3N3b3Jk",
+		"YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ=", // padding
+		"deploy:" + "s3cretPassword",        // plaintext
+		"YnhveTpR" + "VkhzSXZvZUxz",         // letters only, marked by mixed case
+	}
+	n := 0
+	for _, form := range forms {
+		for _, name := range names {
+			for _, scheme := range schemes {
+				for _, cred := range creds {
+					in := strings.NewReplacer("N", name, "S", scheme, "C", cred).Replace(form)
+					n++
+					out := Redact(in)
+					if strings.Contains(out, cred) {
+						t.Errorf("Redact(%q) = %q, still holds the credential", in, out)
+					}
+					if !strings.Contains(out, name) {
+						t.Errorf("Redact(%q) = %q, lost the header name", in, out)
+					}
+				}
+			}
+		}
+	}
+	if n != 600 {
+		t.Errorf("checked %d lines, want 600", n)
+	}
+}
+
+// A Basic match that is kept or rejected must not hide a real header after it.
+func TestRedactRejectedBasicMatchDoesNotHideALaterHeader(t *testing.T) {
+	const cred = "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk"
+	for _, c := range []struct{ name, in, want string }{
+		{
+			"a kept 512-character credential ends right before the next header",
+			"Authorization: Basic " + strings.Repeat("1", 511) + "_Authorization: Basic " + cred,
+			"Authorization: Basic [REDACTED]Authorization: Basic [REDACTED]",
+		},
+		{
+			"a rejected match does not hide the next header",
+			"Authorization: Basic " + strings.Repeat("X", 500) + "_authorization:basic " + cred,
+			"Authorization: Basic " + strings.Repeat("X", 500) + "_authorization:basic [REDACTED]",
+		},
+		{
+			"a placeholder that is not a credential does not hide the next one",
+			"Authorization: Basic YOUR_CREDENTIALS_HERE then Authorization: Basic " + cred,
+			"Authorization: Basic YOUR_CREDENTIALS_HERE then Authorization: Basic [REDACTED]",
+		},
+		{
+			"a Basic match does not hide a keyword assignment after it",
+			"Authorization: Basic YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ= password=hunter2hunter2",
+			"Authorization: Basic [REDACTED] [REDACTED]",
+		},
+		{
+			"a non-ASCII letter before the name is not a letter Python's [a-z] counts",
+			"\u00e9authorization: basic " + cred,
+			"\u00e9authorization: basic [REDACTED]",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// The task's own failing case: the value after an upper-case name with a
+// suffix must not survive.
+func TestRedactRemovesSuffixedNameValues(t *testing.T) {
+	for _, in := range []string{"DB_PASSWORD_PROD=" + "hunter2hunter2", "SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3"} {
+		if got := Redact(in); got == in {
+			t.Errorf("Redact(%q) = %q, want the value redacted", in, got)
+		}
+	}
+}
+
+func TestRedactSuffixedNamesExactOutput(t *testing.T) {
+	const v = "abcdef" + "123456"
+	cases := []struct{ in, want string }{
+		{"DB_PASSWORD_PROD=" + "hunter2hunter2", "DB_[REDACTED]"},
+		{"SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3", "[REDACTED]"},
+		{"export GITHUB_TOKEN_RO=" + "ghxabc123abc123abc123", "export GITHUB_[REDACTED]"},
+		{"DB_PASSWORD_PROD=" + "12345678", "DB_[REDACTED]"},
+		{"GITHUB_TOKEN_READ_ONLY_FOR_CI=" + v, "GITHUB_[REDACTED]"},
+		{"STRIPE_API_KEY_LIVE_EU_WEST_1=" + v, "STRIPE_[REDACTED]"},
+		{"DB_PASSWORD2_PROD=" + v, "DB_[REDACTED]"},
+		{"JWT_SECRET_SIGNING_KEY_X=" + v, "JWT_[REDACTED]"},
+		{"DB_PASSWORD_PROD: " + `"longpassword"`, "DB_[REDACTED]"},
+		{`{"DB_PASSWORD_PROD":"` + `longpassword"}`, `{"DB_[REDACTED]}`},
+		{`{\"DB_PASSWORD_PROD\":\"` + `longpassword\"}`, `{\"DB_[REDACTED]}`},
+		{"DB_PASSWORD_PROD => " + "'Tr0ub4dor-and-3'", "DB_[REDACTED]"},
+		{"API_TOKEN_V2=" + v + " password=" + "hunter22x", "[REDACTED] [REDACTED]"},
+	}
+	// A bare keyword with a one-part suffix is redacted whole: no keyword
+	// prefix is left behind.
+	for _, name := range []string{
+		"API_KEY_X", "APIKEY_X", "API_TOKEN_X", "ACCESS_TOKEN_X", "AUTH_TOKEN_X", "TOKEN_X",
+		"SECRET_X", "PRIVATE_KEY_X", "ACCESS_KEY_X", "ACCOUNT_KEY_X", "PASSWORD_X", "PASSWD_X",
+		"PWD_X", "PASSWORD2", "TOKEN_A_B_C_D_E_F",
+	} {
+		cases = append(cases, struct{ in, want string }{name + "=" + "valueabc123", "[REDACTED]"})
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// A suffixed match must not swallow the assignment after it.
+func TestRedactSuffixedNameDoesNotHideTheAssignmentAfterIt(t *testing.T) {
+	in := "TOKEN_COUNT=123456 API_TOKEN_X=" + "abcdef123456"
+	if got, want := Redact(in), "TOKEN_COUNT=123456 [REDACTED]"; got != want {
+		t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+	}
+}
+
+// A TOKEN name keeps a value of 1-64 digits. Where the value starts right
+// after a backslash or '>', the plugin's regexp backtracks and takes that
+// character into the value, so the digits are redacted.
+func TestRedactSuffixedTokenDigitRule(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"TOKEN_COUNT=" + strings.Repeat("1", 65), "[REDACTED]"},
+		{`TOKEN_COUNT="123456"`, "[REDACTED]"},
+		{"SECRET_TOKEN_COUNT=123456", "[REDACTED]"},
+		{`TOKEN_X=\123456`, "[REDACTED]"},
+		{"TOKEN_COUNT=>123456", "[REDACTED]"},
+		{"TOKEN_COUNT:>123456", "[REDACTED]"},
+		{"API_TOKEN_X=>123456789", "[REDACTED]"},
+		{"TOKEN_COUNT=123456 API_TOKEN_X=" + "abcdef123456", "TOKEN_COUNT=123456 [REDACTED]"},
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestRedactKeepsSuffixedCountsAndLimits(t *testing.T) {
+	for _, in := range []string{
+		"TOKEN_COUNT=123456",
+		"TOKEN2_COUNT=123456",
+		"MAX_TOKEN_LIMIT=4096000",
+		"TOKEN_COUNT=" + strings.Repeat("9", 64),
+		"TOKEN_COUNT => 123456",
+		"TOKEN_COUNT=> 123456",
+		"token_count: 123456",
+		"SECRET_ROTATION_DAYS=90",
+		"PASSWORD_MIN_LENGTH=12",
+		"TOKEN_A_B_C_D_E_F_G=" + "valueabc123",
+		"db_password_prod=" + "hunter2",
+		// Every rejected match restarts one character later: a retry that
+		// does not advance hangs here.
+		strings.Repeat("TOKEN_COUNT=123456 ", 50),
+	} {
+		if got := Redact(in); got != in {
+			t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
+		}
 	}
 }

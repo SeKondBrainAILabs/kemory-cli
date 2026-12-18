@@ -374,3 +374,26 @@ func TestTOMLMultilineStringClosedByExtraQuotes(t *testing.T) {
 		})
 	}
 }
+
+func TestTOMLWriteRefusesAnArrayOfServerTables(t *testing.T) {
+	const body = "[[mcp_servers]]\nfoo = 1\n"
+	for _, host := range []string{"codex", "grok"} {
+		t.Run(host, func(t *testing.T) {
+			home := setHome(t)
+			path := filepath.Join(home, host, "config.toml")
+			mustWrite(t, path, body)
+			err := WriteEntry(host, path, "kemory", LaunchFor("prod"))
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("got %v", err)
+			}
+			for _, want := range []string{"could not be edited safely", "[mcp_servers.kemory]"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("missing %q in %v", want, err)
+				}
+			}
+			if read(t, path) != body {
+				t.Fatal("the file was changed")
+			}
+		})
+	}
+}

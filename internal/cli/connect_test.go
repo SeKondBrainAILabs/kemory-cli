@@ -215,6 +215,128 @@ func TestUseFailuresLeaveTheSelectionAlone(t *testing.T) {
 	}
 }
 
+// seedPreviousOrg signs in against kemoryURL with orgAcme already selected, so a
+// failed switch has a previous org to restore.
+func seedPreviousOrg(t *testing.T, kemoryURL string) {
+	t.Helper()
+	setHome(t)
+	saveCreds(t, kemoryURL)
+	c, err := config.LoadCredentials("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ActiveOrgID = orgAcme
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func activeOrg(t *testing.T) string {
+	t.Helper()
+	c, err := config.LoadCredentials("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.ActiveOrgID
+}
+
+func TestUseRestoresThePreviousOrgWhenTheCheckFails(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   int
+	}{
+		{"500", http.StatusInternalServerError, exits.Failure},
+		{"503", http.StatusServiceUnavailable, exits.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/me" || r.Header.Get("Authorization") != "Bearer at" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			seedPreviousOrg(t, srv.URL)
+			code, _, errOut := run(t, "use", orgOther)
+			if code != tc.want {
+				t.Fatalf("exit code: got %d, want %d (stderr %q)", code, tc.want, errOut)
+			}
+			if !strings.Contains(errOut, "active org unchanged") {
+				t.Fatalf("stderr: %q", errOut)
+			}
+			if got := activeOrg(t); got != orgAcme {
+				t.Fatalf("active org: got %q, want the previous %q", got, orgAcme)
+			}
+		})
+	}
+}
+
+func TestUseRestoresThePreviousOrgWhenTheCheckCannotConnect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/me" || r.Header.Get("Authorization") != "Bearer at" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	seedPreviousOrg(t, srv.URL)
+	code, _, errOut := run(t, "use", orgOther)
+	if code != exits.Network {
+		t.Fatalf("exit code: got %d, want %d (stderr %q)", code, exits.Network, errOut)
+	}
+	if !strings.Contains(errOut, "Cannot reach") {
+		t.Fatalf("stderr: %q", errOut)
+	}
+	if got := activeOrg(t); got != orgAcme {
+		t.Fatalf("active org: got %q, want the previous %q", got, orgAcme)
+	}
+}
+
+func TestUseRefusesAnAmbiguousName(t *testing.T) {
+	srv := fakeAPI(t, `[{"org_id":"`+orgAcme+`","name":"Acme"},{"org_id":"`+orgOther+`","name":"Acme"}]`)
+	seedPreviousOrg(t, srv.URL)
+	code, _, errOut := run(t, "use", "acme")
+	if code != exits.Usage {
+		t.Fatalf("exit code: got %d, want %d (stderr %q)", code, exits.Usage, errOut)
+	}
+	if !strings.Contains(errOut, "is ambiguous (2 matches)") {
+		t.Fatalf("stderr: %q", errOut)
+	}
+	if got := activeOrg(t); got != orgAcme {
+		t.Fatalf("active org: got %q, want %q", got, orgAcme)
+	}
+}
+
+func TestUseReportsAFailedOrgList(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/me/orgs" || r.Header.Get("Authorization") != "Bearer at" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	seedPreviousOrg(t, srv.URL)
+	code, _, errOut := run(t, "use", "acme")
+	if code != exits.Unavailable {
+		t.Fatalf("exit code: got %d, want %d (stderr %q)", code, exits.Unavailable, errOut)
+	}
+	if !strings.Contains(errOut, "could not list orgs to resolve 'acme'") {
+		t.Fatalf("stderr: %q", errOut)
+	}
+	if got := activeOrg(t); got != orgAcme {
+		t.Fatalf("active org: got %q, want %q", got, orgAcme)
+	}
+}
+
 func fakeReleases(t *testing.T, body string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
