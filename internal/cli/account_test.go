@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -87,6 +88,65 @@ func TestKeysCreatePrintsTheKeyAndWarnsWhenPending(t *testing.T) {
 	}
 	if scopes := body["declared_scopes"].([]any); len(scopes) != 1 {
 		t.Fatalf("keys must be read-only without --write: %v", scopes)
+	}
+}
+
+func TestKeysCreateWithWriteDeclaresReadAndWriteScopesWithTheReason(t *testing.T) {
+	setHome(t)
+	v := newFakeVault(t, map[string]func(http.ResponseWriter){
+		"/api/v1/agents": jsonReply(201, `{"agent_id": "ag-1", "api_key": "kemory_newKey", "status": "active"}`),
+	})
+	code, out, errOut := run(t, "keys", "create", "--name", "x", "--write", "--reason", "r")
+	if code != 0 {
+		t.Fatalf("got exit %d\n%s\n%s", code, out, errOut)
+	}
+	body := v.bodies["/api/v1/agents"]
+	want := []any{
+		map[string]any{"scope": "memory:read", "reason": "r"},
+		map[string]any{"scope": "memory:write", "reason": "r"},
+	}
+	if !reflect.DeepEqual(body["declared_scopes"], want) {
+		t.Fatalf("declared_scopes = %v, want %v", body["declared_scopes"], want)
+	}
+	if body["agent_name"] != "x" {
+		t.Fatalf("agent_name = %v", body["agent_name"])
+	}
+	if v.methods["/api/v1/agents"] != http.MethodPost {
+		t.Fatalf("method %q", v.methods["/api/v1/agents"])
+	}
+}
+
+func TestKeysCreateFailureExitsWithTheStatusCodeAndPrintsNoKey(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		body   string
+		detail string
+		exit   int
+	}{
+		{403, `{"detail": "not allowed to create keys"}`, "not allowed to create keys", exits.Forbidden},
+		{409, `{"detail": "agent name already exists"}`, "agent name already exists", exits.Conflict},
+		{500, `{"detail": "internal error"}`, "internal error", exits.Failure},
+	} {
+		t.Run(fmt.Sprint(c.status), func(t *testing.T) {
+			setHome(t)
+			newFakeVault(t, map[string]func(http.ResponseWriter){
+				"/api/v1/agents": jsonReply(c.status, c.body),
+			})
+			code, out, errOut := run(t, "keys", "create", "--name", "x", "--write", "--reason", "r")
+			if code != c.exit {
+				t.Fatalf("got exit %d, want %d\n%s\n%s", code, c.exit, out, errOut)
+			}
+			for _, want := range []string{fmt.Sprintf("Key creation failed: %d", c.status), c.detail} {
+				if !strings.Contains(errOut, want) {
+					t.Fatalf("missing %q in stderr:\n%s", want, errOut)
+				}
+			}
+			for _, bad := range []string{"Key created", "api_key"} {
+				if strings.Contains(out+errOut, bad) {
+					t.Fatalf("failure printed %q:\n%s\n%s", bad, out, errOut)
+				}
+			}
+		})
 	}
 }
 
