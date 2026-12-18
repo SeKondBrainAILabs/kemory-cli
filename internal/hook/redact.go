@@ -55,10 +55,12 @@ const (
 // assignment, so "the secret key is stored in vault" is prose. The assignment
 // is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat comma). A
 // JavaScript arrow function whose parameter is a keyword (`token => token.trim()`)
-// is redacted too: a missed password is worse.
+// is redacted too: a missed password is worse. A quoted value runs to its
+// closing quote, spaces included (a passphrase), as in redact.py; an unquoted
+// one stops at whitespace.
 var secret = regexp.MustCompile(`(?i)((?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
 	`|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key` +
-	`|secret|password|passwd|pwd)\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*\\?["']?[^` + wsClass + `"',;}]{6,}` +
+	`|secret|password|passwd|pwd)\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*(?:\\?"[^"\n]{6,256}"|\\?'[^'\n]{6,256}'|\\?["']?[^` + wsClass + `"',;}]{6,})` +
 	`|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}` +
 	`|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}` +
 	`|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
@@ -149,7 +151,14 @@ func Redact(text string) string {
 	var spans [][2]int
 	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
-			spans = append(spans, [2]int{m[0], m[1]})
+			end := m[1]
+			// Only secret's quoted-value branch can end in a quote. The
+			// closing quote is matched to prove the value is closed, but
+			// stays in the text.
+			if p == secret && (text[end-1] == '"' || text[end-1] == '\'') {
+				end--
+			}
+			spans = append(spans, [2]int{m[0], end})
 		}
 	}
 	for _, p := range []*regexp.Regexp{stripeKey, urlPassword} {
