@@ -38,6 +38,9 @@ var HTTPClient = &http.Client{
 // Sleep is the poll delay. Overridable in tests.
 var Sleep = time.Sleep
 
+// Now is the clock the device-flow deadline reads. Overridable in tests.
+var Now = time.Now
+
 // FlowError is a device-flow or refresh failure.
 type FlowError struct{ Message string }
 
@@ -163,9 +166,9 @@ func RequestDeviceCode(issuer, clientID, challenge string) (*DeviceCode, error) 
 
 // PollForToken blocks until the user approves or the device code expires.
 func PollForToken(issuer, clientID string, dc *DeviceCode, verifier string) (*Token, error) {
-	deadline := time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
+	deadline := Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
 	interval := time.Duration(dc.Interval) * time.Second
-	for time.Now().Before(deadline) {
+	for Now().Before(deadline) {
 		form := url.Values{
 			"client_id":   {clientID},
 			"device_code": {dc.DeviceCode},

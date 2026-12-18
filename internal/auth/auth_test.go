@@ -32,6 +32,22 @@ func noSleep(t *testing.T) *[]time.Duration {
 	return &slept
 }
 
+// fakeClock freezes Now and makes Sleep record each delay and advance Now by
+// it, so the device-flow deadline passes without real waiting.
+func fakeClock(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var slept []time.Duration
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldNow, oldSleep := Now, Sleep
+	Now = func() time.Time { return now }
+	Sleep = func(d time.Duration) {
+		slept = append(slept, d)
+		now = now.Add(d)
+	}
+	t.Cleanup(func() { Now, Sleep = oldNow, oldSleep })
+	return &slept
+}
+
 // fakeIssuer answers the device endpoint, then the token endpoint with the
 // given sequence of (status, body) replies.
 type fakeIssuer struct {
@@ -265,9 +281,7 @@ func TestPollForTokenFailuresAreFlowErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			setHome(t)
-			old := Sleep
-			Sleep = func(time.Duration) { time.Sleep(1100 * time.Millisecond) }
-			t.Cleanup(func() { Sleep = old })
+			fakeClock(t)
 			srv := httptest.NewServer(&fakeIssuer{replies: [][2]string{tt.reply}})
 			if tt.closed {
 				srv.Close()
@@ -304,5 +318,44 @@ func TestRefreshWithoutAccessTokenKeepsTheSavedSession(t *testing.T) {
 	saved, _ := config.LoadCredentials("prod")
 	if saved == nil || saved.AccessToken != "old" {
 		t.Fatalf("saved credentials changed: %+v", saved)
+	}
+}
+
+func TestPollForTokenStopsAtTheDeviceCodeDeadline(t *testing.T) {
+	pending := [2]string{"400", `{"error": "authorization_pending"}`}
+	slowDown := [2]string{"400", `{"error": "slow_down"}`}
+	tests := []struct {
+		name      string
+		replies   [][2]string
+		wantSlept []time.Duration
+	}{
+		{"pending replies sleep the interval until the deadline", [][2]string{pending, pending}, []time.Duration{5 * time.Second, 5 * time.Second}},
+		{"slow_down lengthens the interval and can pass the deadline", [][2]string{slowDown}, []time.Duration{10 * time.Second}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setHome(t)
+			slept := fakeClock(t)
+			issuer := &fakeIssuer{replies: tt.replies}
+			srv := httptest.NewServer(issuer)
+			defer srv.Close()
+			dc := &DeviceCode{DeviceCode: "dc", ExpiresIn: 10, Interval: 5}
+			tok, err := PollForToken(srv.URL, "kemory-cli", dc, "")
+			var flow *FlowError
+			if !errors.As(err, &flow) || tok != nil || flow.Message != "device code expired before approval" {
+				t.Fatalf("got %v %v, want the expiry FlowError", tok, err)
+			}
+			if len(issuer.forms) != len(tt.replies) {
+				t.Fatalf("token polls = %d, want %d", len(issuer.forms), len(tt.replies))
+			}
+			if len(*slept) != len(tt.wantSlept) {
+				t.Fatalf("slept %v, want %v", *slept, tt.wantSlept)
+			}
+			for i, d := range tt.wantSlept {
+				if (*slept)[i] != d {
+					t.Fatalf("slept %v, want %v", *slept, tt.wantSlept)
+				}
+			}
+		})
 	}
 }
