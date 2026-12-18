@@ -53,6 +53,7 @@ func TestUnsafeTargetsAreDropped(t *testing.T) {
 		{"query", "https://api.kemory.in.sekondbrain.ai/?q=1"},
 		{"foreign host", "https://evil.example.com"},
 		{"suffix host", "https://api.kemory.in.sekondbrain.ai.evil.com"},
+		{"fragment", "https://api.kemory.in.sekondbrain.ai/#frag"},
 		{"invalid port", "https://api.kemory.in.sekondbrain.ai:99999"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -166,6 +167,28 @@ func TestDiscoverHomeCell(t *testing.T) {
 	defer srv.Close()
 	if got := DiscoverHomeCell(srv.URL, http.Header{}); got != "" {
 		t.Fatalf("a 401 must mean stay put, got %q", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDiscoverHomeCellIgnoresAnAnswerNamingTheHostItAsked(t *testing.T) {
+	asked := KnownCellAPIHosts["mumbai"]
+	old := HTTPClient
+	t.Cleanup(func() { HTTPClient = old })
+	c := *old
+	c.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.WriteString(`{"is_home_cell": false, "cell_hosts": {"api": "` + asked + `"}}`)
+		return rec.Result(), nil
+	})
+	HTTPClient = &c
+	for _, base := range []string{asked, asked + "/"} {
+		if got := DiscoverHomeCell(base, http.Header{}); got != "" {
+			t.Fatalf("base %q: got %q, want no move to the host that was asked", base, got)
+		}
 	}
 }
 
