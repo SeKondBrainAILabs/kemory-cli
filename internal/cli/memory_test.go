@@ -142,6 +142,101 @@ func TestRememberNamespaceConflictExitsConflict(t *testing.T) {
 	}
 }
 
+func TestRememberFlagsBecomeExactBodyFields(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		args []string
+		want map[string]any
+	}{
+		{"visibility", []string{"--visibility", "org-public"}, map[string]any{"visibility": "org-public"}},
+		{"team", []string{"--visibility", "team", "--team", "team-1"}, map[string]any{"visibility": "team", "team_id": "team-1"}},
+		{"session", []string{"--session", "sess-9"}, map[string]any{"session_id": "sess-9"}},
+		{"occurred at", []string{"--occurred-at", "2026-01-02T03:04:05Z"}, map[string]any{"occurred_at": "2026-01-02T03:04:05Z"}},
+		{"force", []string{"--force"}, map[string]any{"allow_duplicate": true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setHome(t)
+			atTerminal(t)
+			v := newFakeVault(t, map[string]func(http.ResponseWriter){
+				"/api/v1/memories": jsonReply(201, `{"memory_id": "x", "namespace": "n"}`),
+			})
+			code, _, errOut := run(t, append([]string{"remember", "a fact"}, c.args...)...)
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			body := v.bodies["/api/v1/memories"]
+			for k, want := range c.want {
+				if body[k] != want {
+					t.Fatalf("body[%q] = %v, want %v (body %v)", k, body[k], want, body)
+				}
+			}
+		})
+	}
+}
+
+func TestRememberOmitsOptionalFieldsWhenFlagsAreUnset(t *testing.T) {
+	setHome(t)
+	atTerminal(t)
+	v := newFakeVault(t, map[string]func(http.ResponseWriter){
+		"/api/v1/memories": jsonReply(201, `{"memory_id": "x", "namespace": "n"}`),
+	})
+	if code, _, _ := run(t, "remember", "a fact"); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	body := v.bodies["/api/v1/memories"]
+	for _, k := range []string{"visibility", "team_id", "session_id", "occurred_at", "allow_duplicate"} {
+		if _, ok := body[k]; ok {
+			t.Fatalf("%s sent without its flag: %v", k, body)
+		}
+	}
+}
+
+func TestRememberRejectsAnInvalidVisibilityBeforeAnyRequest(t *testing.T) {
+	setHome(t)
+	atTerminal(t)
+	v := newFakeVault(t, map[string]func(http.ResponseWriter){
+		"/api/v1/memories": jsonReply(201, `{"memory_id": "x", "namespace": "n"}`),
+	})
+	code, _, errOut := run(t, "remember", "a fact", "--visibility", "everyone")
+	if code != exits.Usage || !strings.Contains(errOut, "--visibility") {
+		t.Fatalf("got %d %q", code, errOut)
+	}
+	if len(v.bodies) != 0 {
+		t.Fatalf("a request was sent: %v", v.bodies)
+	}
+}
+
+func TestRememberJSONPrintsTheServerBody(t *testing.T) {
+	setHome(t)
+	atTerminal(t)
+	newFakeVault(t, map[string]func(http.ResponseWriter){
+		"/api/v1/memories": jsonReply(201, `{"memory_id":"`+memID+`","namespace":"n","extra":"kept"}`),
+	})
+	code, out, _ := run(t, "remember", "a fact", "--json")
+	if code != 0 || strings.Contains(out, "Stored") {
+		t.Fatalf("got %d %q", code, out)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, out)
+	}
+	if got["memory_id"] != memID || got["extra"] != "kept" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestRememberServerErrorExitsFailure(t *testing.T) {
+	setHome(t)
+	atTerminal(t)
+	newFakeVault(t, map[string]func(http.ResponseWriter){
+		"/api/v1/memories": jsonReply(500, `{"detail": "boom"}`),
+	})
+	code, out, errOut := run(t, "remember", "a fact")
+	if code != exits.Failure || strings.Contains(out, "Stored") || !strings.Contains(errOut, "500") {
+		t.Fatalf("got %d %q %q", code, out, errOut)
+	}
+}
+
 func TestRecallTableAndHonestCounts(t *testing.T) {
 	setHome(t)
 	v := newFakeVault(t, map[string]func(http.ResponseWriter){
