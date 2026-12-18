@@ -62,3 +62,64 @@ func TestProfileOverrides(t *testing.T) {
 		t.Fatalf("overrides not applied: %+v", p)
 	}
 }
+
+// clearEnvOverrides stops values from the caller's shell leaking into tests
+// that read the environments file or apply profile overrides.
+func clearEnvOverrides(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"KEMORY_ENVIRONMENTS_FILE", "KEMORY_ENV", "KEMORY_OIDC_ISSUER", "KEMORY_URL", "KEMORY_CLI_CLIENT_ID", "KEMORY_DASHBOARD_URL"} {
+		t.Setenv(name, "")
+	}
+}
+
+func TestEnvironmentsFileOverrideIsRead(t *testing.T) {
+	setHome(t)
+	clearEnvOverrides(t)
+	custom := filepath.Join(t.TempDir(), "custom.json")
+	os.WriteFile(custom, []byte(`{"Corp": {"issuer": "https://i", "kemory_url": "https://corp"}}`), 0o600)
+	t.Setenv("KEMORY_ENVIRONMENTS_FILE", custom)
+	if env, err := ResolveEnv("corp"); err != nil || env != "corp" {
+		t.Fatalf("env from the override file: %v %v", env, err)
+	}
+	if p := EnvProfile("corp"); p.KemoryURL != "https://corp" {
+		t.Fatalf("profile: %+v", p)
+	}
+}
+
+func TestInvalidEnvironmentsFileYieldsOnlyBuiltIns(t *testing.T) {
+	setHome(t)
+	clearEnvOverrides(t)
+	bad := filepath.Join(t.TempDir(), "environments.json")
+	// "bad" has the wrong type, so decoding fails after "staging" was decoded.
+	os.WriteFile(bad, []byte(`{"staging": {"issuer": "https://i"}, "bad": 5}`), 0o600)
+	t.Setenv("KEMORY_ENVIRONMENTS_FILE", bad)
+	if got := len(Environments()); got != len(builtinEnvironments) {
+		t.Fatalf("want only built-ins, got %d envs", got)
+	}
+	_, err := ResolveEnv("staging")
+	if err == nil || !strings.Contains(err.Error(), "unknown env 'staging'") {
+		t.Fatalf("want unknown env, got %v", err)
+	}
+	if !strings.Contains(err.Error(), bad) {
+		t.Fatalf("error should name the file %s: %v", bad, err)
+	}
+}
+
+func TestUnreadableEnvironmentsFileYieldsOnlyBuiltIns(t *testing.T) {
+	setHome(t)
+	clearEnvOverrides(t)
+	// A directory exists but cannot be read as a file.
+	t.Setenv("KEMORY_ENVIRONMENTS_FILE", t.TempDir())
+	if got := len(Environments()); got != len(builtinEnvironments) {
+		t.Fatalf("want only built-ins, got %d envs", got)
+	}
+}
+
+func TestDashboardURLOverridesProfile(t *testing.T) {
+	setHome(t)
+	clearEnvOverrides(t)
+	t.Setenv("KEMORY_DASHBOARD_URL", "https://dash.example")
+	if p := EnvProfile("prod"); p.DashboardURL != "https://dash.example" {
+		t.Fatalf("dashboard override not applied: %s", p.DashboardURL)
+	}
+}
