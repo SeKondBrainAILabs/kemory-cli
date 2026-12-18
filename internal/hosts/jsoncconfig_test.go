@@ -1,6 +1,7 @@
 package hosts
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -202,4 +203,161 @@ func TestZedRemovingTheLastServerDeletesAFileThatHeldOnlyIt(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("file still there: %v", err)
 	}
+}
+
+func TestZedEditsAroundEscapedQuotesAndCommentMarkersInStrings(t *testing.T) {
+	rows := []struct {
+		name  string
+		input string
+		keeps []string
+		// servers are the members context_servers must hold after the write.
+		servers []string
+	}{
+		{
+			name:  "escaped quote in a root key and value",
+			input: "{\n  \"a\\\"b\": 1,\n  \"theme\": \"say \\\"hi\\\" \\\\\"\n}",
+			keeps: []string{`"a\"b": 1`, `"theme": "say \"hi\" \\"`},
+		},
+		{
+			name:    "escaped quote and a brace inside a string in an existing servers object",
+			input:   "{\n  \"context_servers\": {\n    \"gh\\\"x\": { \"command\": \"a\\\"}b\" }\n  }\n}",
+			keeps:   []string{`"gh\"x": { "command": "a\"}b" }`},
+			servers: []string{`gh"x`, "kemory"},
+		},
+		{
+			name:  "string ending in an escaped backslash",
+			input: `{ "path": "C:\\", "x": 1 }`,
+			keeps: []string{`"path": "C:\\", "x": 1 }`},
+		},
+		{
+			name:  "comment markers and braces inside a string",
+			input: `{ "t": "}{ // /* " }`,
+			keeps: []string{`"t": "}{ // /* " }`},
+		},
+		{
+			// Pinned as it is today: the comment runs to the end of the text.
+			name:  "unclosed block comment after the root object",
+			input: `{ "theme": 1 } /* oops`,
+			keeps: []string{`"theme": 1 } /* oops`},
+		},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			setHome(t)
+			path := ResolveConfig("zed")
+			writeTestFile(t, path, row.input)
+			if err := WriteEntry("zed", path, "kemory", LaunchFor("prod")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			got := read(t, path)
+			if names := KemoryEntries("zed", path); len(names) != 1 || names[0] != "kemory" {
+				t.Fatalf("entries: %v\n%s", names, got)
+			}
+			for _, keep := range row.keeps {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("lost %q:\n%s", keep, got)
+				}
+			}
+			doc, err := decodeJSONC(got)
+			if err != nil {
+				t.Fatalf("result does not decode: %v\n%s", err, got)
+			}
+			servers := jsoncServers(doc, "context_servers")
+			if _, ok := servers["kemory"]; !ok {
+				t.Fatalf("kemory is not in context_servers:\n%s", got)
+			}
+			for _, name := range row.servers {
+				if _, ok := servers[name]; !ok {
+					t.Fatalf("context_servers lacks %q:\n%s", name, got)
+				}
+			}
+
+			if err := RemoveEntries("zed", path, []string{"kemory"}); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			got = read(t, path)
+			if strings.Contains(got, "kemory") {
+				t.Fatalf("kemory left after remove:\n%s", got)
+			}
+			for _, keep := range row.keeps {
+				if !strings.Contains(got, keep) {
+					t.Fatalf("remove lost %q:\n%s", keep, got)
+				}
+			}
+			if _, err := decodeJSONC(got); err != nil {
+				t.Fatalf("removed result does not decode: %v\n%s", err, got)
+			}
+		})
+	}
+}
+
+func TestZedRefusesMalformedSettingsAndLeavesThemUnchanged(t *testing.T) {
+	rows := []struct{ name, input string }{
+		{"unclosed block comment inside the object", `{ "theme": 1 /* oops`},
+		{"unterminated string", `{ "theme": "One Dark }`},
+		{"invalid escape", `{ "theme": "\q" }`},
+		{"raw tab inside a string", "{ \"theme\": \"a\tb\" }"},
+		{"truncated value", `{ "theme": `},
+		{"truncated object after a comma", `{ "theme": 1,`},
+		{"truncated array", `{ "g": [80, `},
+		{"truncated nested servers object", `{ "context_servers": { "gh": {`},
+		{"unquoted key", `{ a: 1 }`},
+	}
+	check := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "is not valid JSON") {
+			t.Fatalf("%s: want an invalid-config error saying %q, got %v", what, "is not valid JSON", err)
+		}
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			setHome(t)
+			path := ResolveConfig("zed")
+			writeTestFile(t, path, row.input)
+			check(t, "write", WriteEntry("zed", path, "kemory", LaunchFor("prod")))
+			if got := read(t, path); got != row.input {
+				t.Fatalf("write changed the file:\n%q", got)
+			}
+			check(t, "remove", RemoveEntries("zed", path, []string{"kemory"}))
+			if got := read(t, path); got != row.input {
+				t.Fatalf("remove changed the file:\n%q", got)
+			}
+		})
+	}
+}
+
+func TestJSONCObjectScansMalformedText(t *testing.T) {
+	bad := []struct{ name, text string }{
+		{"unclosed block comment inside the object", `{ "theme": 1 /* oops`},
+		{"unterminated string", `{ "theme": "One`},
+		{"invalid escape", `{ "theme": "\q" }`},
+		{"value at end of text", `{ "theme": `},
+		{"array at end of text", `{ "g": [80, `},
+		{"bad value inside an array", `{ "g": [{ "a" ] }`},
+		{"object at end of text", `{ "theme": 1,`},
+		{"key not a string", `{ a: 1 }`},
+		{"no colon", `{ "a" 1 }`},
+		{"empty text", ``},
+		{"root not an object", `[1]`},
+	}
+	for _, row := range bad {
+		t.Run(row.name, func(t *testing.T) {
+			if _, _, _, err := jsoncObject(row.text, "context_servers"); !errors.Is(err, errJSONC) {
+				t.Fatalf("jsoncObject(%q) error = %v, want errJSONC", row.text, err)
+			}
+		})
+	}
+
+	t.Run("a lone comma is an empty object", func(t *testing.T) {
+		root, _, _, err := jsoncObject(`{,}`, "context_servers")
+		if err != nil || len(root) != 0 {
+			t.Fatalf("members %v, error %v", root, err)
+		}
+	})
+	t.Run("an escaped quote is part of a key", func(t *testing.T) {
+		root, _, _, err := jsoncObject(`{ "a\"b": 1 }`, "context_servers")
+		if err != nil || len(root) != 1 || root[0].name != `a"b` {
+			t.Fatalf("members %v, error %v", root, err)
+		}
+	})
 }
