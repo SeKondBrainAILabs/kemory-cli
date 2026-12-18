@@ -253,6 +253,36 @@ func envInt(name string, def int) int {
 	return def
 }
 
+// stateFileName is the marker file for a session id, always a single name
+// inside stateDir. Ordinary ids keep the plugin's name: "nosession" for none,
+// cut to 64 bytes, '/' as '_'.
+func stateFileName(id string) string {
+	name := id
+	if name == "" {
+		name = "nosession"
+	}
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	name = strings.ReplaceAll(name, "/", "_")
+	if filepath.Separator != '/' {
+		// On Windows a backslash is a separator too, so it would nest or leave
+		// the directory. Elsewhere it is an ordinary name character.
+		name = strings.ReplaceAll(name, string(filepath.Separator), "_")
+	}
+	if strings.Trim(name, ". ") == "" {
+		// A name of only dots and spaces is the directory itself or its
+		// parent (Windows also drops trailing ones).
+		name = strings.Map(func(r rune) rune {
+			if r == '.' || r == ' ' {
+				return '_'
+			}
+			return r
+		}, name)
+	}
+	return name
+}
+
 // maxChars bounds the digest body, in characters.
 const maxChars = 8000
 
@@ -263,14 +293,7 @@ func Plan(e Event, turns []string, source string) *Capture {
 		return nil
 	}
 	dir := stateDir()
-	name := e.SessionID
-	if name == "" {
-		name = "nosession"
-	}
-	if len(name) > 64 {
-		name = name[:64]
-	}
-	statePath := filepath.Join(dir, strings.ReplaceAll(name, "/", "_"))
+	statePath := filepath.Join(dir, stateFileName(e.SessionID))
 	state := captureState{}
 	if raw, err := os.ReadFile(statePath); err == nil {
 		if json.Unmarshal(raw, &state) != nil {
