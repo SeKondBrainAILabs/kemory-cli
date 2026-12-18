@@ -629,3 +629,53 @@ func TestAnswersMeIsFalseForAHostThatIsNotAURL(t *testing.T) {
 		t.Fatal("answersMe reported true for an unparsable host")
 	}
 }
+
+func TestCompletionAndResourceTemplatesResultsAreRelayed(t *testing.T) {
+	setup(t)
+	up, srv := newUpstream(t, func(method string, p json.RawMessage, h http.Header) (int, string) {
+		switch method {
+		case "completion/complete":
+			return ok(`{"completion": {"values": ["alpha", "beta"], "hasMore": true}}`)
+		case "resources/templates/list":
+			return ok(`{"resourceTemplates": [{"uriTemplate": "kemory://memory/{id}", "name": "memory"}]}`)
+		}
+		return defaultReply(method, p, h)
+	})
+	saveCreds(t, srv.URL, "https://unused.invalid", time.Hour)
+	resp := session(t, initReq,
+		`{"jsonrpc": "2.0", "id": 2, "method": "completion/complete", "params": {"ref": {"type": "ref/prompt", "name": "enhance"}, "argument": {"name": "q", "value": "a"}}}`,
+		`{"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list"}`)
+
+	c := result(t, resp["2"])["completion"].(map[string]any)
+	if v := c["values"].([]any); len(v) != 2 || v[0] != "alpha" || v[1] != "beta" || c["hasMore"] != true {
+		t.Fatalf("completion not relayed: %v", c)
+	}
+	tpl := result(t, resp["3"])["resourceTemplates"].([]any)
+	if len(tpl) != 1 || tpl[0].(map[string]any)["uriTemplate"] != "kemory://memory/{id}" {
+		t.Fatalf("templates not relayed: %v", tpl)
+	}
+	calls := up.callsTo("completion/complete")
+	if len(calls) != 1 || !strings.Contains(string(calls[0].Params), `"value":"a"`) {
+		t.Fatalf("params not forwarded: %v", calls)
+	}
+}
+
+func TestAnUpstreamReplyThatIsNotJSONBecomesAJSONRPCError(t *testing.T) {
+	setup(t)
+	_, srv := newUpstream(t, func(method string, p json.RawMessage, h http.Header) (int, string) {
+		if method == "prompts/get" {
+			return 200, "<html>gateway page</html>"
+		}
+		return defaultReply(method, p, h)
+	})
+	saveCreds(t, srv.URL, "https://unused.invalid", time.Hour)
+	// session fails on any stdout line that is not a JSON-RPC message.
+	resp := session(t, initReq, `{"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "x"}}`)
+	if len(resp) != 2 {
+		t.Fatalf("expected exactly the initialize and error replies: %v", resp)
+	}
+	e, ok := resp["2"]["error"].(map[string]any)
+	if !ok || !strings.Contains(e["message"].(string), "upstream returned invalid JSON") {
+		t.Fatalf("want an invalid JSON error, got %v", resp["2"])
+	}
+}
