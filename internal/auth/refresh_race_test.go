@@ -137,3 +137,22 @@ func TestRefreshRejectedWhenSavedSessionAlsoExpiredMeansLogIn(t *testing.T) {
 		t.Fatalf("Sleep called %d times, want 0", len(*saved))
 	}
 }
+
+// A session another process saved is only used when it has more than 60s left:
+// one about to expire would fail on the next request, so the user must log in.
+func TestRefreshRejectedWhenSavedSessionExpiresWithinSixtySecondsMeansLogIn(t *testing.T) {
+	setHome(t)
+	saved := noSleep(t)
+	var issuer string
+	srv := rejectingIssuer(t, func() { saveRotated(t, issuer, 30*time.Second) })
+	issuer = srv.URL
+	saveCreds(t, srv.URL, 0)
+
+	c, err := ValidCredentials("prod", false)
+	if c != nil || err != nil {
+		t.Fatalf("got %v %v, want nil nil", c, err)
+	}
+	if len(*saved) != 0 {
+		t.Fatalf("Sleep called %d times, want 0", len(*saved))
+	}
+}
