@@ -179,7 +179,7 @@ func TestDiscoverHomeCellIgnoresAnAnswerNamingTheHostItAsked(t *testing.T) {
 	old := HTTPClient
 	t.Cleanup(func() { HTTPClient = old })
 	c := *old
-	c.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		rec.WriteString(`{"is_home_cell": false, "cell_hosts": {"api": "` + asked + `"}}`)
 		return rec.Result(), nil
