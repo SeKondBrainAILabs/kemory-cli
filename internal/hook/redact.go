@@ -16,8 +16,9 @@ import (
 )
 
 // The patterns and the algorithm in Redact mirror redact.py in the
-// kemory-plugin repository at commit d7f8e2da; keep the two in step. Python's
-// re engine and Go's RE2 differ in a few places, handled like this:
+// kemory-plugin repository at commit d7f8e2da, plus its BEARER pattern from
+// commit 9751203c; keep the two in step. Python's re engine and Go's RE2
+// differ in a few places, handled like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
 //     rule is a prefix group, and only the key's own group is redacted.
@@ -55,8 +56,7 @@ const (
 // is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat comma). A
 // JavaScript arrow function whose parameter is a keyword (`token => token.trim()`)
 // is redacted too: a missed password is worse.
-var secret = regexp.MustCompile(`(?i)(bearer[` + wsClass + `]+[` + wordClass + `\-.]{8,}` +
-	`|(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
+var secret = regexp.MustCompile(`(?i)((?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
 	`|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key` +
 	`|secret|password|passwd|pwd)\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*\\?["']?[^` + wsClass + `"',;}]{6,}` +
 	`|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}` +
@@ -93,6 +93,14 @@ const keyScanRunes = 16384
 // header, leaking the value. The \b keeps words like task-... and disk-...
 // from matching.
 var skDashed = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{16,}`)
+
+// A bearer token is RFC 6750's b64token: letters, digits and - . _ ~ + /, then
+// optional '=' padding. It is its own pattern, unioned in Redact, for the
+// reason given at skDashed: as a branch of secret, a class with '/' and '='
+// won the leftmost match and swallowed a following keyword, so "Bearer
+// abcdefgh/token=se:cretvalue" leaked ":cretvalue". There is no upper bound on
+// the length, since a cap would leave the tail of a long token in the text.
+var bearer = regexp.MustCompile(`(?i)bearer[` + wsClass + `]+[` + wordClass + `.~+/=-]{8,}`)
 
 // Vendor key shapes with a fixed prefix. Each is its own pattern, unioned in
 // Redact, and not a branch of secret, for the reason given at skDashed. All
@@ -134,12 +142,12 @@ const placeholder = "[REDACTED]"
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
 	// Private-key blocks go first, as their own pass. Then the union of the
-	// matches of secret, skDashed and the four vendor key patterns, and
+	// matches of secret, bearer, skDashed and the four vendor key patterns, and
 	// urlPassword's password group. Overlapping spans merge into one
 	// placeholder.
 	text = redactKeyBlocks(text)
 	var spans [][2]int
-	for _, p := range []*regexp.Regexp{secret, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
+	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
 			spans = append(spans, [2]int{m[0], m[1]})
 		}
