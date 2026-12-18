@@ -155,6 +155,26 @@ func TestRedactKeepsProse(t *testing.T) {
 		"task_test_" + "abcdefghijklmnopqrstuvwxyz",
 		"RK_LIVE_" + "RESTRICTEDKEYFORWEBHOOKS",
 		"bearer tokens expire after an hour",
+		// The Basic scheme as a word, a placeholder or code that builds the
+		// header: no credential follows.
+		"use Basic auth over HTTPS only",
+		"the basic authorization flow is deprecated",
+		"Authorization: Basic or Bearer?",
+		"Authorization: Basic $CREDS",
+		"authentication, authorization, basic accounting",
+		"Authorization: Basic\nSomething happened here",
+		"Authorization: Basic <credentials>",
+		`headers={"Authorization": f"Basic {token}"}`,
+		`req.Header.Set("Authorization", "Basic "+creds)`,
+		"The Authorization: Basic header contains the user",
+		"Authorization: Basic authentication is weak",
+		"Authorization: Basic Authentication is weak",
+		"Authorization: Basic YOUR_CREDENTIALS_HERE",
+		// A letter right before the name makes it part of another word. U+017F
+		// and U+212A count as letters for Python's case-insensitive [a-z].
+		"xauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
+		"\u017fauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
+		"\u212aauthorization: basic " + "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk",
 	} {
 		t.Run(in, func(t *testing.T) {
 			if got := Redact(in); got != in {
@@ -437,5 +457,123 @@ func TestRedactRemovesWholeQuotedValue(t *testing.T) {
 		if strings.Contains(got, "horse") || strings.Contains(got, "battery staple") {
 			t.Errorf("Redact(%q) = %q, still holds part of the quoted password", in, got)
 		}
+	}
+}
+
+// HTTP Basic credentials are base64 of user:password, so they decode to a
+// plaintext password. Redact handles "Bearer <token>" but must not let the
+// Basic scheme through either: users paste curl commands into prompts, and
+// capture stores those prompts.
+func TestRedactRemovesHTTPBasicCredentials(t *testing.T) {
+	const cred = "ZGVwbG95OnMzY3JldFBhc3N3b3Jk" // deploy:s3cretPassword
+	for _, in := range []string{
+		"Authorization: Basic " + cred,
+		`curl -H "Authorization: Basic ` + cred + `" https://example.test/api`,
+		`{"Authorization": "Basic ` + cred + `"}`,
+	} {
+		if out := Redact(in); strings.Contains(out, cred) {
+			t.Errorf("Redact(%q) = %q, still holds the Basic credential", in, out)
+		}
+	}
+}
+
+// The header name and the scheme stay readable: only the credential goes.
+func TestRedactKeepsBasicAuthHeaderNameAndScheme(t *testing.T) {
+	const cred = "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk"
+	for _, c := range []struct{ in, want string }{
+		{"Authorization: Basic " + cred, "Authorization: Basic [REDACTED]"},
+		{`curl -H "Authorization: Basic ` + cred + `" https://example.test/api`, `curl -H "Authorization: Basic [REDACTED]" https://example.test/api`},
+		{`{"Authorization": "Basic ` + cred + `"}`, `{"Authorization": "Basic [REDACTED]"}`},
+	} {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// Each header name, scheme spelling and credential shape, in each way a
+// program writes a header, 600 lines in all. N is the header name, S the
+// scheme and C the credential.
+func TestRedactRemovesBasicCredentialInEveryHeaderForm(t *testing.T) {
+	forms := []string{
+		`N: S C`,
+		`N=S C`,
+		`N: "S C"`,
+		`{"N": "S C"}`,
+		`{\"N\": \"S C\"}`,
+		`conn.setRequestProperty("N", "S C")`,
+		`proxy_set_header N "S C";`,
+		`{'N' => 'S C'}`,
+		`headers['N'] = 'S C'`,
+		"curl -H 'N: S\tC' https://example.test/api",
+	}
+	names := []string{"Authorization", "Proxy-Authorization", "HTTP_AUTHORIZATION", "authorization", "AUTHORIZATION"}
+	schemes := []string{"Basic", "basic", "BASIC"}
+	creds := []string{
+		"ZGVwbG95OnMzY3JldFBhc3N3b3Jk",
+		"YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ=", // padding
+		"deploy:" + "s3cretPassword",        // plaintext
+		"YnhveTpR" + "VkhzSXZvZUxz",         // letters only, marked by mixed case
+	}
+	n := 0
+	for _, form := range forms {
+		for _, name := range names {
+			for _, scheme := range schemes {
+				for _, cred := range creds {
+					in := strings.NewReplacer("N", name, "S", scheme, "C", cred).Replace(form)
+					n++
+					out := Redact(in)
+					if strings.Contains(out, cred) {
+						t.Errorf("Redact(%q) = %q, still holds the credential", in, out)
+					}
+					if !strings.Contains(out, name) {
+						t.Errorf("Redact(%q) = %q, lost the header name", in, out)
+					}
+				}
+			}
+		}
+	}
+	if n != 600 {
+		t.Errorf("checked %d lines, want 600", n)
+	}
+}
+
+// A Basic match that is kept or rejected must not hide a real header after it.
+func TestRedactRejectedBasicMatchDoesNotHideALaterHeader(t *testing.T) {
+	const cred = "ZGVwbG95" + "OnMzY3JldFBhc3N3b3Jk"
+	for _, c := range []struct{ name, in, want string }{
+		{
+			"a kept 512-character credential ends right before the next header",
+			"Authorization: Basic " + strings.Repeat("1", 511) + "_Authorization: Basic " + cred,
+			"Authorization: Basic [REDACTED]Authorization: Basic [REDACTED]",
+		},
+		{
+			"a rejected match does not hide the next header",
+			"Authorization: Basic " + strings.Repeat("X", 500) + "_authorization:basic " + cred,
+			"Authorization: Basic " + strings.Repeat("X", 500) + "_authorization:basic [REDACTED]",
+		},
+		{
+			"a placeholder that is not a credential does not hide the next one",
+			"Authorization: Basic YOUR_CREDENTIALS_HERE then Authorization: Basic " + cred,
+			"Authorization: Basic YOUR_CREDENTIALS_HERE then Authorization: Basic [REDACTED]",
+		},
+		{
+			"a Basic match does not hide a keyword assignment after it",
+			"Authorization: Basic YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ= password=hunter2hunter2",
+			"Authorization: Basic [REDACTED] [REDACTED]",
+		},
+		{
+			"a non-ASCII letter before the name is not a letter Python's [a-z] counts",
+			"\u00e9authorization: basic " + cred,
+			"\u00e9authorization: basic [REDACTED]",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
 	}
 }

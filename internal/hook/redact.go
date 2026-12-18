@@ -17,11 +17,16 @@ import (
 
 // The patterns and the algorithm in Redact mirror redact.py in the
 // kemory-plugin repository at commit d7f8e2da, plus its BEARER pattern from
-// commit 9751203c; keep the two in step. Python's re engine and Go's RE2
-// differ in a few places, handled like this:
+// commit 9751203c and its AUTH_BASIC pattern from commit 009131ee; keep the
+// two in step. Python's re engine and Go's RE2 differ in a few places, handled
+// like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
 //     rule is a prefix group, and only the key's own group is redacted.
+//     AUTH_BASIC's lookbehind (no letter right before "authorization") is a
+//     check on the previous rune in authBasicSpans, its lookaheads are the
+//     separator branch before "basic" and the shape check in
+//     basicCredentialShaped, and authBasicSpans scans the way finditer does.
 //   - RE2 rejects repeat counts above 1000, and a pattern that fails to
 //     compile panics at package init, which would break every kemory command.
 //     The plugin's private-key scan is capped at 16384 characters, so it is
@@ -139,14 +144,102 @@ var (
 var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsClass + `:/]{0,256}:` +
 	`([^` + wsClass + `/?#]{1,256})@`)
 
+// authBasic matches the credential of an "Authorization: Basic <credential>"
+// header, which is base64 of user:password and so decodes to a plaintext
+// password. The header name is authorization in any case and any spelling that
+// ends in it (Proxy-Authorization, HTTP_AUTHORIZATION). It may be separated
+// from the scheme by ':', '=' or '=>', with quotes, JSON escapes and a
+// closing ']' between (a header map, setRequestProperty("N", "Basic ..."),
+// proxy_set_header N "Basic ..."). Only group 1, the credential, is redacted,
+// so the name and the scheme stay readable. It is its own pattern, unioned in
+// Redact, for the reason given at skDashed: as a branch of secret it would win
+// the leftmost match and swallow a following password=. A credential that
+// starts with '$', '<' or '{' is a template placeholder ($CREDS,
+// <credentials>, {token}), not a credential. Match with authBasicSpans, not FindAll: it adds the letter
+// check and the shape check, which RE2 cannot express.
+var authBasic = regexp.MustCompile(`(?i)authorization` +
+	`(?:(?:\\?["']?\]?[ \t]{0,16}[:=]>?|\\?["'][ \t]{0,16},)[ \t]{0,16}\\?["']?|[ \t]{1,16}\\?["'])` +
+	`basic[ \t]{1,16}` +
+	`([^` + wsClass + `"'\\,;$<{][^` + wsClass + `"'\\,;]{5,511})`)
+
+var (
+	// asciiLetter holds one letter, with Go's case folding: it matches U+017F
+	// and U+212A too, as Python's case-insensitive [a-z] does.
+	asciiLetter = regexp.MustCompile(`(?i)^[a-z]$`)
+	// wsRune holds one character of wsClass.
+	wsRune = regexp.MustCompile(`^[` + wsClass + `]$`)
+)
+
+// basicRunes caps the credential run that basicCredentialShaped looks at: the
+// plugin's lookahead reaches 512 characters in and then up to 511 further.
+const basicRunes = 1023
+
+// authBasicSpans returns the credential span of each authBasic match, scanning
+// the way Python's finditer does. After a kept match the scan resumes at its
+// end, so a credential that ends right before the next header does not hide it;
+// after a rejected one it resumes one character past the match start, so a
+// header inside the rejected match's credential is still found. FindAll cannot
+// do the second: it resumes at the end of every match, kept or not.
+func authBasicSpans(text string) [][2]int {
+	var spans [][2]int
+	pos := 0
+	for pos < len(text) {
+		m := authBasic.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		start, credStart, credEnd := pos+m[0], pos+m[2], pos+m[3]
+		// A letter right before "authorization" makes it part of a longer word.
+		// The previous rune is read from the whole text, not from text[pos:].
+		_, size := utf8.DecodeLastRuneInString(text[:start])
+		if (size == 0 || !asciiLetter.MatchString(text[start-size:start])) && basicCredentialShaped(text[credStart:]) {
+			spans = append(spans, [2]int{credStart, credEnd})
+			pos += m[1]
+			continue
+		}
+		_, size = utf8.DecodeRuneInString(text[start:])
+		pos = start + size
+	}
+	return spans
+}
+
+// basicCredentialShaped reports whether the text after "basic " looks like a
+// credential and not a word: s is the text from the credential's first
+// character. Take the run up to the first whitespace, quote, backslash, comma
+// or semicolon. The run is shaped when one of its first 512 characters is a
+// digit or one of + / = : @ ! # % & *, or when its first lowercase ASCII
+// letter is within the first 512 characters and an uppercase one follows it
+// within 511 more. That keeps "Authorization: Basic authentication is weak"
+// and "Basic YOUR_CREDENTIALS_HERE" as prose, and keeps base64 and user:pass.
+func basicCredentialShaped(s string) bool {
+	lower := -1
+	i := 0
+	for _, r := range s {
+		if i >= basicRunes || strings.ContainsRune(`"'\,;`, r) || wsRune.MatchString(string(r)) {
+			break
+		}
+		if i < 512 && (r >= '0' && r <= '9' || strings.ContainsRune("+/=:@!#%&*", r)) {
+			return true
+		}
+		if lower < 0 && r >= 'a' && r <= 'z' && i < 512 {
+			lower = i
+		}
+		if lower >= 0 && i > lower && i <= lower+511 && r >= 'A' && r <= 'Z' {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
 const placeholder = "[REDACTED]"
 
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
 	// Private-key blocks go first, as their own pass. Then the union of the
 	// matches of secret, bearer, skDashed and the four vendor key patterns, and
-	// urlPassword's password group. Overlapping spans merge into one
-	// placeholder.
+	// the password group of urlPassword and the credential group of authBasic.
+	// Overlapping spans merge into one placeholder.
 	text = redactKeyBlocks(text)
 	var spans [][2]int
 	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
@@ -166,6 +259,7 @@ func Redact(text string) string {
 			spans = append(spans, [2]int{m[2], m[3]})
 		}
 	}
+	spans = append(spans, authBasicSpans(text)...)
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i][0] != spans[j][0] {
 			return spans[i][0] < spans[j][0]
