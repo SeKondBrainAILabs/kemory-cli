@@ -6,10 +6,10 @@ import (
 )
 
 // The tables below carry the redaction cases of the Kemory plugin's test suite
-// (test/test_hooks.py in kemory-plugin at commit d7f8e2da), so a change to one
-// copy of the patterns that the other does not follow fails here. Credential
-// shaped values are built by concatenation, so the source holds no complete
-// key literal.
+// (test/test_hooks.py in kemory-plugin at commit d7f8e2da, plus the BEARER
+// cases from commit 9751203c), so a change to one copy of the patterns that
+// the other does not follow fails here. Credential shaped values are built by
+// concatenation, so the source holds no complete key literal.
 
 // wantRedacted fails unless in comes back with a placeholder and none of the
 // fragments that must be gone.
@@ -154,6 +154,7 @@ func TestRedactKeepsProse(t *testing.T) {
 		"the Stripe sk_live_ key goes in the vault",
 		"task_test_" + "abcdefghijklmnopqrstuvwxyz",
 		"RK_LIVE_" + "RESTRICTEDKEYFORWEBHOOKS",
+		"bearer tokens expire after an hour",
 	} {
 		t.Run(in, func(t *testing.T) {
 			if got := Redact(in); got != in {
@@ -209,6 +210,53 @@ func TestRedactDashedSkNameDoesNotHideTheSecretAfterIt(t *testing.T) {
 func TestRedactVendorKeyDoesNotHideTheSecretAfterIt(t *testing.T) {
 	wantRedacted(t, "glpat-"+strings.Repeat("x", 20)+"-password="+"hunter2hunter2",
 		"hunter2hunter2", strings.Repeat("x", 20))
+}
+
+// A bearer token is RFC 6750's b64token: letters, digits and - . _ ~ + /,
+// then optional '=' padding. Base64-encoded opaque tokens use '+', '/' and
+// '='. Redact must hide the whole token, not stop at the first '+' or '/'
+// and leave the rest of the credential in the stored text.
+func TestRedactHidesTheWholeBearerToken(t *testing.T) {
+	for _, token := range []string{
+		"abcdEFGH/ijklMNOPqrstUVWXyz012345==",
+		"abcdEFGH+ijklMNOPqrstUVWXyz012345",
+		"abcdEFGH~ijklMNOPqrstUVWXyz012345",
+	} {
+		t.Run(token, func(t *testing.T) {
+			in := "curl -H 'Authorization: Bearer " + token + "' https://api.example.com"
+			got := Redact(in)
+			if strings.Contains(got, "ijklMNOP") {
+				t.Errorf("Redact(%q) = %q, part of the token is left", in, got)
+			}
+		})
+	}
+}
+
+// Every character of the b64token alphabet must be part of the match, early
+// in the token and late in it.
+func TestRedactHidesEachBearerTokenCharacter(t *testing.T) {
+	base := "Ab3dEf6hIj" + "KlMn0pQr5tUv"
+	for _, ch := range "+/~=-._" {
+		for _, p := range []int{2, 12} {
+			token := base[:p] + string(ch) + base[p+1:]
+			t.Run(token, func(t *testing.T) {
+				wantRedacted(t, "Authorization: Bearer "+token, token[len(token)-10:])
+			})
+		}
+	}
+}
+
+// A bearer token's '/' and '=' must not let it win the leftmost match over a
+// keyword assignment right after it and leave that value in the text.
+func TestRedactBearerTokenDoesNotHideTheSecretAfterIt(t *testing.T) {
+	for _, c := range []struct{ in, gone string }{
+		{"Bearer abcdefgh/" + "token=se:" + "cretvalue", "cretvalue"},
+		{"Bearer abcdefgh/" + "secret=ab:" + "cdefghijkl", "cdefghijkl"},
+		{"Bearer " + "password=" + "abc:defghi", "defghi"},
+		{"Authorization: Bearer " + "abc/DEF+ghi/JKL" + "mnopqrstuv==", "JKLmnopqrstuv"},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantRedacted(t, c.in, c.gone) })
+	}
 }
 
 // Fake key material only: the repo is public.
