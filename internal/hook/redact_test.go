@@ -426,3 +426,16 @@ func TestRedactASCIIWordBoundaryRedactsMore(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactRemovesWholeQuotedValue(t *testing.T) {
+	for _, in := range []string{
+		`{"password": "correct horse ` + `battery staple"}`,
+		`{'password': 'correct horse ` + `battery staple'}`,
+		`password = "correct horse ` + `battery staple" next`,
+	} {
+		got := Redact(in)
+		if strings.Contains(got, "horse") || strings.Contains(got, "battery staple") {
+			t.Errorf("Redact(%q) = %q, still holds part of the quoted password", in, got)
+		}
+	}
+}
