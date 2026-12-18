@@ -361,3 +361,78 @@ func TestJSONCObjectScansMalformedText(t *testing.T) {
 		}
 	})
 }
+
+func TestZedRefusesContextServersThatIsNotAnObject(t *testing.T) {
+	for name, body := range map[string]string{
+		"array":  `{"context_servers": []}`,
+		"string": `{"context_servers": "x"}`,
+		"null":   `{"context_servers": null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setHome(t)
+			path := ResolveConfig("zed")
+			writeTestFile(t, path, body)
+			err := WriteEntry("zed", path, "kemory", LaunchFor("prod"))
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("got %v", err)
+			}
+			if !strings.Contains(err.Error(), "has a context_servers that is not a JSON object") {
+				t.Fatalf("got %v", err)
+			}
+			if read(t, path) != body {
+				t.Fatal("the file was changed")
+			}
+		})
+	}
+}
+
+// The error is not wrapped in ErrInvalidConfig, so these tests match the text.
+func TestZedWriteRefusesDuplicateKeys(t *testing.T) {
+	for name, body := range map[string]string{
+		"duplicate context_servers": `{"context_servers": {}, "context_servers": {"other": {"command": "o"}}}`,
+		"duplicate server":          `{"context_servers": {"kemory": {"command": "a"}, "kemory": {"command": "b"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setHome(t)
+			path := ResolveConfig("zed")
+			writeTestFile(t, path, body)
+			err := WriteEntry("zed", path, "kemory", LaunchFor("prod"))
+			if err == nil || !strings.Contains(err.Error(), "kemory could not edit it safely") {
+				t.Fatalf("got %v", err)
+			}
+			if read(t, path) != body {
+				t.Fatal("the file was changed")
+			}
+		})
+	}
+}
+
+func TestZedRemovalRefusesDuplicateKeys(t *testing.T) {
+	setHome(t)
+	path := ResolveConfig("zed")
+	const body = `{"context_servers": {"kemory": {"command": "a"}}, "context_servers": {"kemory": {"command": "b"}}}`
+	writeTestFile(t, path, body)
+	err := RemoveEntries("zed", path, []string{"kemory"})
+	if err == nil || !strings.Contains(err.Error(), "kemory could not edit it safely") {
+		t.Fatalf("got %v", err)
+	}
+	if read(t, path) != body {
+		t.Fatal("the file was changed")
+	}
+}
+
+// A fix to the cut will change this case: the file is valid, and kemory
+// refuses it today.
+func TestZedRemovalRefusesACutThatWouldBreakTheFile(t *testing.T) {
+	setHome(t)
+	path := ResolveConfig("zed")
+	const body = "{\n  \"context_servers\": { // mine\n    \"kemory\": {\"command\": \"x\"}}\n}\n"
+	writeTestFile(t, path, body)
+	err := RemoveEntries("zed", path, []string{"kemory"})
+	if err == nil || !strings.Contains(err.Error(), "kemory could not edit it safely") {
+		t.Fatalf("got %v", err)
+	}
+	if read(t, path) != body {
+		t.Fatal("the file was changed")
+	}
+}
