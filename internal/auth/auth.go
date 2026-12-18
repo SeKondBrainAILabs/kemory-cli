@@ -183,6 +183,9 @@ func PollForToken(issuer, clientID string, dc *DeviceCode, verifier string) (*To
 			if err := json.Unmarshal(body, &tok); err != nil {
 				return nil, &FlowError{Message: fmt.Sprintf("token response is not JSON: %v", err)}
 			}
+			if tok.AccessToken == "" {
+				return nil, &FlowError{Message: "token response has no access_token"}
+			}
 			return &tok, nil
 		}
 		var e struct {
@@ -308,6 +311,9 @@ func Refresh(creds *config.Credentials) error {
 	var tok Token
 	if err := json.Unmarshal(body, &tok); err != nil {
 		return &FlowError{Message: fmt.Sprintf("refresh response is not JSON: %v", err)}
+	}
+	if tok.AccessToken == "" {
+		return &FlowError{Message: "refresh response has no access_token. Run `kemory login`."}
 	}
 	creds.AccessToken = tok.AccessToken
 	if tok.RefreshToken != "" {

@@ -256,6 +256,7 @@ func TestPollForTokenFailuresAreFlowErrors(t *testing.T) {
 	}{
 		{name: "closed server", closed: true, expires: 600, want: "device flow token request failed:"},
 		{name: "200 with a non-JSON body", reply: [2]string{"200", "<html>welcome</html>"}, expires: 600, want: "token response is not JSON:"},
+		{name: "200 without an access_token", reply: [2]string{"200", `{"expires_in": 300}`}, expires: 600, want: "token response has no access_token"},
 		{name: "unknown error code", reply: [2]string{"400", `{"error": "teapot"}`}, expires: 600, want: `device flow unexpected response: 400 {"error": "teapot"}`},
 		{name: "non-JSON error body", reply: [2]string{"500", "upstream down"}, expires: 600, want: "device flow unexpected response: 400 upstream down"},
 		{name: "expired_token from the issuer", reply: [2]string{"400", `{"error": "expired_token", "error_description": "too late"}`}, expires: 600, want: "device flow expired_token: too late"},
@@ -283,5 +284,25 @@ func TestPollForTokenFailuresAreFlowErrors(t *testing.T) {
 				t.Fatalf("message %q does not contain %q", flow.Message, tt.want)
 			}
 		})
+	}
+}
+
+// A 200 from the token endpoint with no access_token is not a new session:
+// Refresh must report a FlowError and leave the saved credentials alone.
+func TestRefreshWithoutAccessTokenKeepsTheSavedSession(t *testing.T) {
+	setHome(t)
+	srv := httptest.NewServer(&fakeIssuer{replies: [][2]string{{"200", `{"expires_in": 300}`}}})
+	defer srv.Close()
+	c := saveCreds(t, srv.URL, 10*time.Second)
+
+	err := Refresh(c)
+
+	var flow *FlowError
+	if !errors.As(err, &flow) {
+		t.Fatalf("Refresh returned %v, want a FlowError", err)
+	}
+	saved, _ := config.LoadCredentials("prod")
+	if saved == nil || saved.AccessToken != "old" {
+		t.Fatalf("saved credentials changed: %+v", saved)
 	}
 }
