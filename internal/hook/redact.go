@@ -232,14 +232,82 @@ func basicCredentialShaped(s string) bool {
 	return false
 }
 
+// suffixed matches an upper-case secret name that carries a suffix, such as
+// DB_PASSWORD_PROD=..., SECRET_KEY_BASE=... or GITHUB_TOKEN_RO=..., which
+// secret misses because only "_" "-" and letters-then-separator may follow its
+// keyword. It mirrors SUFFIXED in redact.py (kemory-plugin commit f91cb31, with
+// the '=>' separator of commit 0bed736). It is its own pattern, unioned in
+// Redact, and not a branch of secret: secret is case-insensitive, and the
+// plugin keeps token_count: 123456 and db_password_prod=... as config. The
+// keywords and the suffix are therefore upper-case only, with no (?i).
+// The whole match is redacted, from the keyword to the end of the value.
+//
+// The plugin skips a TOKEN-family value of 1-64 digits (TOKEN_COUNT=123456)
+// with a negative lookahead, which RE2 lacks. Group 1 captures the TOKEN
+// keyword and group 2 its value, and suffixedSpans rejects the match in code.
+// Python's optional '\' and '>' of the separator backtrack into the value
+// when the digits follow them, so TOKEN_X=\123456 and TOKEN_COUNT=>123456 are
+// redacted there: the rejection does not apply when the byte before the value
+// is '\' or '>'. After a rejection the scan resumes one character past the
+// match start, as finditer does.
+const (
+	suffixedSuffix = `(?:[0-9]{1,4}(?:_[A-Z0-9]{1,16}){0,6}|(?:_[A-Z0-9]{1,16}){1,6})`
+	suffixedSep    = `\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*\\?`
+	suffixedValue  = `"[^"\n]{6,256}"|'[^'\n]{6,256}'|["']?[^` + wsClass + `"',;}]{6,}`
+)
+
+var suffixed = regexp.MustCompile(`(API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)` + suffixedSuffix + suffixedSep +
+	`(` + suffixedValue + `)` +
+	`|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)` + suffixedSuffix + suffixedSep +
+	`(?:` + suffixedValue + `)`)
+
+// digitsOnly reports whether s is 1-64 ASCII digits and nothing else.
+func digitsOnly(s string) bool {
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// suffixedSpans returns the span of each kept suffixed match, scanning the way
+// Python's finditer does: after a kept match at its end, after a rejected one
+// one byte past its start. FindAll cannot do the second.
+func suffixedSpans(text string) [][2]int {
+	var spans [][2]int
+	pos := 0
+	for pos < len(text) {
+		m := suffixed.FindStringSubmatchIndex(text[pos:])
+		if m == nil {
+			break
+		}
+		start, end := pos+m[0], pos+m[1]
+		if m[2] >= 0 {
+			valStart := pos + m[4]
+			if digitsOnly(text[valStart:pos+m[5]]) && text[valStart-1] != '\\' && text[valStart-1] != '>' {
+				pos = start + 1
+				continue
+			}
+		}
+		spans = append(spans, [2]int{start, end})
+		pos = end
+	}
+	return spans
+}
+
 const placeholder = "[REDACTED]"
 
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
 	// Private-key blocks go first, as their own pass. Then the union of the
 	// matches of secret, bearer, skDashed and the four vendor key patterns, and
-	// the password group of urlPassword and the credential group of authBasic.
-	// Overlapping spans merge into one placeholder.
+	// the password group of urlPassword and the credential group of authBasic,
+	// and the kept matches of suffixed. Overlapping spans merge into one
+	// placeholder.
 	text = redactKeyBlocks(text)
 	var spans [][2]int
 	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
@@ -260,6 +328,7 @@ func Redact(text string) string {
 		}
 	}
 	spans = append(spans, authBasicSpans(text)...)
+	spans = append(spans, suffixedSpans(text)...)
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i][0] != spans[j][0] {
 			return spans[i][0] < spans[j][0]
