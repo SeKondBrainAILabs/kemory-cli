@@ -316,6 +316,21 @@ func TestRedactRemovesWholePrivateKeyBlocks(t *testing.T) {
 	})
 }
 
+// The scan limit is written as a literal on purpose: the test above derives
+// its input from keyScanRunes, so it cannot notice the constant drifting from
+// the plugin's 16384.
+func TestRedactPrivateKeyScanWindowIsSixteenKiB(t *testing.T) {
+	begin, end := "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
+	within := begin + strings.Repeat(".", 16384) + end + " after"
+	if got, want := Redact(within), "[REDACTED] after"; got != want {
+		t.Errorf("END starting 16384 characters after BEGIN: got %d bytes, want the whole block redacted", len(got))
+	}
+	beyond := begin + strings.Repeat(".", 16385) + end + " after"
+	if got := Redact(beyond); !strings.Contains(got, end) {
+		t.Errorf("END starting 16385 characters after BEGIN: block was redacted whole, want the scan to stop at 16384")
+	}
+}
+
 func TestRedactKeepsPublicKeysAndCertificates(t *testing.T) {
 	for _, label := range []string{"PUBLIC KEY", "CERTIFICATE"} {
 		t.Run(label, func(t *testing.T) {
