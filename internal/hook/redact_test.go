@@ -7,9 +7,10 @@ import (
 
 // The tables below carry the redaction cases of the Kemory plugin's test suite
 // (test/test_hooks.py in kemory-plugin at commit d7f8e2da, plus the BEARER
-// cases from commit 9751203c), so a change to one copy of the patterns that
-// the other does not follow fails here. Credential shaped values are built by
-// concatenation, so the source holds no complete key literal.
+// cases from commit 9751203c and the quoted-value cases from commit 900dd20),
+// so a change to one copy of the patterns that the other does not follow fails
+// here. Credential shaped values are built by concatenation, so the source
+// holds no complete key literal.
 
 // wantRedacted fails unless in comes back with a placeholder and none of the
 // fragments that must be gone.
@@ -328,12 +329,12 @@ func TestRedactRemovesWholePrivateKeyBlocks(t *testing.T) {
 	}
 
 	// A service-account file pasted whole: newlines are a literal backslash-n.
-	// The key name goes too: after the block pass, "private_key": "[REDACTED]
-	// is itself a keyword and a value.
+	// The key name goes too: after the block pass, "private_key": "[REDACTED]\n"
+	// is a keyword and a quoted value, and both go up to the closing quote.
 	head := `{"private_key": "-----BEGIN PRIVATE KEY-----\n` + keyBody[0] + `\n` + keyBody[1]
 	t.Run("json escaped, terminated", func(t *testing.T) {
 		got := Redact(head + `\n-----END PRIVATE KEY-----\n", "client_email": "a@b.c"}`)
-		if want := `{"[REDACTED]", "client_email": "a@b.c"}`; got != want {
+		if want := `{"[REDACTED], "client_email": "a@b.c"}`; got != want {
 			t.Errorf("Redact = %q, want %q", got, want)
 		}
 	})
@@ -674,5 +675,98 @@ func TestRedactKeepsSuffixedCountsAndLimits(t *testing.T) {
 		if got := Redact(in); got != in {
 			t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
 		}
+	}
+}
+
+// A quoted password value may hold spaces (a passphrase). Redact must remove
+// the whole quoted value, not only its first word.
+func TestRedactRemovesAWholeQuotedPassphrase(t *testing.T) {
+	for _, in := range []string{
+		`password: "correct horse battery staple"`,
+		`DB_PASSWORD='correct horse battery staple'`,
+		`{"password": "correct horse battery staple"}`,
+	} {
+		out := Redact(in)
+		for _, word := range []string{"horse", "battery", "staple"} {
+			if strings.Contains(out, word) {
+				t.Errorf("Redact(%q) = %q, still holds %q from the passphrase", in, out, word)
+			}
+		}
+	}
+}
+
+// Every keyword of the secret pattern takes a quoted passphrase whole, in each
+// way a value is assigned. The passphrase holds spaces, a comma and a
+// semicolon, none of which may end the value.
+func TestRedactRemovesQuotedValuesForEveryKeyword(t *testing.T) {
+	keywords := []string{
+		"password", "passwd", "pwd", "secret", "token", "api_key", "api_token",
+		"access_token", "auth_token", "private_key", "access_key", "account_key",
+		"AWS_SECRET_ACCESS_KEY",
+	}
+	const value = "correct horse, battery; staple"
+	forms := []struct{ name, tmpl string }{
+		{"colon, double quotes", `K: "V"`},
+		{"equals, single quotes", `K='V'`},
+		{"json", `{"K": "V"}`},
+		{"json escaped", `{\"K\": \"V\"}`},
+		{"fat arrow", `K => "V"`},
+	}
+	for _, k := range keywords {
+		for _, f := range forms {
+			t.Run(k+" "+f.name, func(t *testing.T) {
+				in := strings.NewReplacer("K", k, "V", value).Replace(f.tmpl)
+				out := Redact(in)
+				if !strings.Contains(out, placeholder) {
+					t.Errorf("Redact(%q) = %q, want a %s", in, out, placeholder)
+				}
+				for _, word := range []string{"correct", "horse", "battery", "staple"} {
+					if strings.Contains(out, word) {
+						t.Errorf("Redact(%q) = %q, still holds %q", in, out, word)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Unquoted values, unclosed quotes and values under six characters are cut
+// where they always were.
+func TestRedactKeepsUnquotedAndShortQuotedValuesAsBefore(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"unquoted", `password: hunter2 and more`, `[REDACTED] and more`},
+		{"unclosed quote", `password: "correct horse`, `[REDACTED] horse`},
+		{"short quoted", `password: "my pw"`, `password: "my pw"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// A quoted value goes up to and including its closing quote, as in redact.py.
+func TestRedactQuotedValueExactOutput(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"plain", `password: "correct horse battery staple"`, `[REDACTED]`},
+		{"env style", `DB_PASSWORD='correct horse battery staple'`, `DB_[REDACTED]`},
+		{"json", `{"password": "correct horse battery staple"}`, `{"[REDACTED]}`},
+		{"json escaped", `{\"password\": \"correct horse battery staple\"}`, `{\"[REDACTED]}`},
+		{"fat arrow", `api_key => "correct horse battery staple"`, `[REDACTED]`},
+		{"text after the value", `token: 'correct horse battery staple', next`, `[REDACTED], next`},
+		{"comma inside quotes", `{"password": "ab,cdefgh12345"}`, `{"[REDACTED]}`},
+		{"semicolon inside quotes", `{"password": "p@ss;word12345"}`, `{"[REDACTED]}`},
+		{"single word", `{"password": "Tr0ub4dor-and-3"}`, `{"[REDACTED]}`},
+		{"python dict", `{'password': 'correct horse battery staple'}`, `{'[REDACTED]}`},
+		{"text after a spaced assignment", `password = "correct horse battery staple" next`, `[REDACTED] next`},
+		{"two json members", `{"api_key": "abcdef123456", "token": "zyxwvu987654"}`, `{"[REDACTED], "[REDACTED]}`},
+		{"two assignments", `token: "abcdef123456" password="hunter22hunter"`, `[REDACTED] [REDACTED]`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
 	}
 }

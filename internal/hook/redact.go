@@ -17,8 +17,9 @@ import (
 
 // The patterns and the algorithm in Redact mirror redact.py in the
 // kemory-plugin repository at commit d7f8e2da, plus its BEARER pattern from
-// commit 9751203c and its AUTH_BASIC pattern from commit 009131ee; keep the
-// two in step. Python's re engine and Go's RE2 differ in a few places, handled
+// commit 9751203c, its AUTH_BASIC pattern from commit 009131ee, its SUFFIXED
+// pattern from commit f91cb31, the quoted-value branch of SECRET from commit
+// 900dd20 and its '=>' separator from commit 0bed736; keep the two in step. Python's re engine and Go's RE2 differ in a few places, handled
 // like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
@@ -61,8 +62,8 @@ const (
 // is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat comma). A
 // JavaScript arrow function whose parameter is a keyword (`token => token.trim()`)
 // is redacted too: a missed password is worse. A quoted value runs to its
-// closing quote, spaces included (a passphrase), as in redact.py; an unquoted
-// one stops at whitespace.
+// closing quote, spaces included (a passphrase), and the closing quote is
+// redacted with it, as in redact.py; an unquoted one stops at whitespace.
 var secret = regexp.MustCompile(`(?i)((?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
 	`|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key` +
 	`|secret|password|passwd|pwd)\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*(?:\\?"[^"\n]{6,256}"|\\?'[^'\n]{6,256}'|\\?["']?[^` + wsClass + `"',;}]{6,})` +
@@ -312,14 +313,7 @@ func Redact(text string) string {
 	var spans [][2]int
 	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
-			end := m[1]
-			// Only secret's quoted-value branch can end in a quote. The
-			// closing quote is matched to prove the value is closed, but
-			// stays in the text.
-			if p == secret && (text[end-1] == '"' || text[end-1] == '\'') {
-				end--
-			}
-			spans = append(spans, [2]int{m[0], end})
+			spans = append(spans, [2]int{m[0], m[1]})
 		}
 	}
 	for _, p := range []*regexp.Regexp{stripeKey, urlPassword} {
