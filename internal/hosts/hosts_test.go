@@ -15,14 +15,43 @@ func setHome(t *testing.T) string {
 	t.Setenv("HOME", dir)
 	t.Setenv("USERPROFILE", dir)
 	t.Setenv("APPDATA", filepath.Join(dir, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "AppData", "Local"))
 	t.Setenv("KEMORY_LAUNCHER", "")
 	t.Setenv("UV", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("CODEX_HOME", "")
+	t.Setenv("COPILOT_HOME", "")
 	apps := ApplicationsDirs
 	ApplicationsDirs = func() []string { return []string{filepath.Join(dir, "Applications")} }
 	t.Cleanup(func() { ApplicationsDirs = apps })
 	return dir
+}
+
+// The guard must hold whatever the machine has set, so each variable starts
+// outside the home that setHome makes.
+func TestSetHomeKeepsEveryHostConfigInTheTempHome(t *testing.T) {
+	outside := t.TempDir()
+	for _, k := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "CODEX_HOME", "COPILOT_HOME"} {
+		t.Setenv(k, outside)
+	}
+	home := setHome(t)
+	inside := func(path string) bool {
+		rel, err := filepath.Rel(home, path)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	// Only Windows reads these two, so check them directly on every OS.
+	for _, k := range []string{"APPDATA", "LOCALAPPDATA"} {
+		if v := os.Getenv(k); !inside(v) {
+			t.Errorf("%s is outside the temp home: %q", k, v)
+		}
+	}
+	for _, name := range Names {
+		for _, path := range ConfigPaths(name) {
+			if !inside(path) {
+				t.Errorf("%s config is outside the temp home: %s", name, path)
+			}
+		}
+	}
 }
 
 func mustWrite(t *testing.T, path, body string) {
