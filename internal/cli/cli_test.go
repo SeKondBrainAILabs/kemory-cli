@@ -65,13 +65,41 @@ func setHome(t *testing.T) string {
 	width := terminalWidth
 	terminalWidth = func() int { return 0 }
 	t.Cleanup(func() { terminalWidth = width })
-	// MCP host configs on Windows live under %APPDATA%.
+	// MCP host configs on Windows live under %APPDATA% and %LOCALAPPDATA%.
 	t.Setenv("APPDATA", filepath.Join(dir, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, "AppData", "Local"))
 	// Tests never reach a real Kemory: anything not pointed at a fake server
 	// goes to a closed local port.
 	t.Setenv("KEMORY_URL", "http://127.0.0.1:1")
 	t.Setenv("KEMORY_OIDC_ISSUER", "http://127.0.0.1:1")
 	return dir
+}
+
+// The guard must hold whatever the machine has set, so each variable starts
+// outside the home that setHome makes.
+func TestSetHomeKeepsEveryHostConfigInTheTempHome(t *testing.T) {
+	outside := t.TempDir()
+	for _, k := range []string{"APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "CODEX_HOME", "COPILOT_HOME"} {
+		t.Setenv(k, outside)
+	}
+	home := setHome(t)
+	inside := func(path string) bool {
+		rel, err := filepath.Rel(home, path)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	// Only Windows reads these two, so check them directly on every OS.
+	for _, k := range []string{"APPDATA", "LOCALAPPDATA"} {
+		if v := os.Getenv(k); !inside(v) {
+			t.Errorf("%s is outside the temp home: %q", k, v)
+		}
+	}
+	for _, name := range hosts.Names {
+		for _, path := range hosts.ConfigPaths(name) {
+			if !inside(path) {
+				t.Errorf("%s config is outside the temp home: %s", name, path)
+			}
+		}
+	}
 }
 
 // run executes the CLI and returns exit code, stdout and stderr.

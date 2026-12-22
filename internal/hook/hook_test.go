@@ -188,8 +188,7 @@ func TestPlanStoresNewTurnsOnce(t *testing.T) {
 }
 
 func TestPlanReadsThePluginsOldMarker(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := isolateCapture(t)
 	dir := filepath.Join(home, ".kemory", ".captured")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
