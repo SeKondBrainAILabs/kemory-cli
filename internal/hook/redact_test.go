@@ -778,8 +778,10 @@ var (
 	ppkLine   = "AAAAgQC" + strings.Repeat("q", 57)
 	ppkLast   = "Zz9Yy8Xx"
 
-	ppkPrefixes = []string{"", "  ", strings.Repeat(" ", 8), strings.Repeat(" ", 40), "\t", "> ", "# ", "// ", "- ",
-		"* ", " * ", "| ", "    | ", ";; ", "-- ", "% ", "1: "}
+	ppkPrefixes = []string{
+		"", "  ", strings.Repeat(" ", 8), strings.Repeat(" ", 40), "\t", "> ", "# ", "// ", "- ",
+		"* ", " * ", "| ", "    | ", ";; ", "-- ", "% ", "1: ",
+	}
 	// LF, CRLF, single-escaped (JSON in a prompt) and double-escaped (JSON in
 	// JSON) \n and \r\n.
 	ppkEOLs = []string{"\n", "\r\n", `\n`, `\r\n`, `\\n`, `\\r\\n`}
@@ -838,8 +840,10 @@ func wantPuttyRedacted(t *testing.T, got string, n int, tail string) {
 func TestRedactRemovesPuttyPrivateLines(t *testing.T) {
 	public := "PuTTY-User-Key-File-3: ssh-rsa\nPublic-Lines: 1\nAAAAB3NzaC1yc2E\n"
 	for _, c := range []struct{ name, in, want string }{
-		{"key with MAC", public + "Private-Lines: 2\nAAAAgQDabcdefghijkl\nAAAAgQDmnopqrstuvwx\nPrivate-MAC: 0123abcd\nthanks",
-			public + "[REDACTED]\nthanks"},
+		{
+			"key with MAC", public + "Private-Lines: 2\nAAAAgQDabcdefghijkl\nAAAAgQDmnopqrstuvwx\nPrivate-MAC: 0123abcd\nthanks",
+			public + "[REDACTED]\nthanks",
+		},
 		{"v1 hash", "Private-Lines: 1\nZz9Yy8Xx\nPrivate-Hash: 0123abcd", "[REDACTED]"},
 		{"no MAC, CRLF", "Private-Lines: 2\r\nAAA\r\nBBB\r\nkeep", "[REDACTED]\r\nkeep"},
 		{"cut off", "Private-Lines: 3\nAAA", "[REDACTED]"},
