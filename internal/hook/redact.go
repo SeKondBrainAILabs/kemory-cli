@@ -11,6 +11,7 @@ package hook
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -19,8 +20,9 @@ import (
 // kemory-plugin repository at commit d7f8e2da, plus its BEARER pattern from
 // commit 9751203c, its AUTH_BASIC pattern from commit 009131ee, its SUFFIXED
 // pattern from commit f91cb31, the quoted-value branch of SECRET from commit
-// 900dd20 and its '=>' separator from commit 0bed736; keep the two in step. Python's re engine and Go's RE2 differ in a few places, handled
-// like this:
+// 900dd20, its '=>' separator from commit 0bed736 and its PuTTY pass
+// (_redact_ppk) from commits f58c8c7 and 0bed736; keep the two in step.
+// Python's re engine and Go's RE2 differ in a few places, handled like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
 //     rule is a prefix group, and only the key's own group is redacted.
@@ -36,7 +38,7 @@ import (
 //     list the same characters as Python's, so a no-break or em space between
 //     a keyword and its value does not let the value through.
 //
-// Three accepted differences in output remain:
+// Four accepted differences in output remain:
 //
 //	(a) \b is ASCII in Go, so next to a non-ASCII letter the two disagree:
 //	    Go redacts more where such a letter sits right before sk- or a URL
@@ -44,6 +46,8 @@ import (
 //	(b) Python's (?i) also matches U+0130 and U+0131 for i; Go's does not.
 //	(c) A character whose Unicode category differs between the Unicode tables
 //	    of Go and of Python is classed differently.
+//	(d) \d is ASCII in Go, so a Private-Lines count written in non-ASCII
+//	    digits is not a header.
 const (
 	// wsClass is the body of a character class equal to Python's \s.
 	wsClass = `\t\n\v\f\r\x1c-\x1f\x85\p{Z}`
@@ -88,6 +92,32 @@ var (
 	// listed on purpose: a general `Name:` would eat ordinary lines.
 	keyTail = regexp.MustCompile(`(?i)^(?:(?:[` + wsClass + `]|\\[rn])+(?:[A-Za-z0-9+/=]{16,}` +
 		`|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]*))*`)
+)
+
+// A PuTTY .ppk file has no BEGIN line and its secret is the Private-Lines
+// body. The file states the body's length, so redactPuTTY takes the header, the
+// next N lines whatever their prefix (indent, '> ', '- ', '// ', line numbers),
+// and the Private-MAC (Private-Hash in v1) line if it follows. A line break is
+// CR, LF, CRLF or a single- or double-escaped backslash-r/n. Up to 8 blank
+// lines (spaces or tabs only) after a break are part of it, so a double-spaced
+// paste does not spend the count on blank lines. The public lines, Comment and
+// Argon2 headers are not secret and stay. The plugin's limits apply:
+//   - a header that is missing or states fewer lines than the body leaks the
+//     rest;
+//   - lines joined by anything else (such as <br>) are one line;
+//   - a blank line that holds a prefix ('>' in a quoted reply) is a line;
+//   - a paste cut off mid-body, or prose saying 'Private-Lines: N', loses the
+//     rest of that line and the next N lines (or the rest of the text).
+const (
+	puttyEOL    = `(?:\r?\n|(?:\\{1,2}r)?\\{1,2}n|\\{1,2}r|\r)`
+	puttyBreaks = puttyEOL + `(?:[ \t]{0,64}` + puttyEOL + `){0,8}`
+)
+
+var (
+	puttyHeader = regexp.MustCompile(`(?i)Private-Lines:[ \t]*(\d{1,3})\b`)
+	puttyBreak  = regexp.MustCompile(puttyBreaks)
+	// puttyMAC is anchored: it is matched only right after the last body line.
+	puttyMAC = regexp.MustCompile(`(?i)^` + puttyBreaks + `[^\r\n]{0,64}?Private-(?:MAC|Hash):[ \t]*[0-9a-f]{0,128}`)
 )
 
 // keyScanRunes caps the scan for an END line per BEGIN line (a 4096-bit RSA
@@ -304,12 +334,12 @@ const placeholder = "[REDACTED]"
 
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
-	// Private-key blocks go first, as their own pass. Then the union of the
-	// matches of secret, bearer, skDashed and the four vendor key patterns, and
-	// the password group of urlPassword and the credential group of authBasic,
-	// and the kept matches of suffixed. Overlapping spans merge into one
-	// placeholder.
-	text = redactKeyBlocks(text)
+	// Private keys go first, as their own passes: BEGIN/END blocks, then PuTTY
+	// private lines. Then the union of the matches of secret, bearer, skDashed
+	// and the four vendor key patterns, and the password group of urlPassword
+	// and the credential group of authBasic, and the kept matches of suffixed.
+	// Overlapping spans merge into one placeholder.
+	text = redactPuTTY(redactKeyBlocks(text))
 	var spans [][2]int
 	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
@@ -393,4 +423,41 @@ func keyBlockEnd(text string, beginEnd int) int {
 		}
 	}
 	return beginEnd + keyTail.FindStringIndex(text[beginEnd:])[1]
+}
+
+// redactPuTTY replaces each PuTTY key's Private-Lines header, body and MAC line
+// with the placeholder. Each search starts where the last one stopped, so the
+// pass stays linear in a text full of headers.
+func redactPuTTY(text string) string {
+	var out strings.Builder
+	cursor := 0
+	for {
+		m := puttyHeader.FindStringSubmatchIndex(text[cursor:])
+		if m == nil {
+			break
+		}
+		start, end := cursor+m[0], cursor+m[1]
+		// The pattern allows 1 to 3 ASCII digits only, so Atoi cannot fail.
+		lines, _ := strconv.Atoi(text[cursor+m[2] : cursor+m[3]])
+		// The body ends where the break after its last line starts, or with the
+		// text when there are fewer lines.
+		if lines > 0 {
+			if breaks := puttyBreak.FindAllStringIndex(text[end:], lines+1); len(breaks) > lines {
+				end += breaks[lines][0]
+			} else {
+				end = len(text)
+			}
+		}
+		if mac := puttyMAC.FindStringIndex(text[end:]); mac != nil {
+			end += mac[1]
+		}
+		out.WriteString(text[cursor:start])
+		out.WriteString(placeholder)
+		cursor = end
+	}
+	if cursor == 0 {
+		return text
+	}
+	out.WriteString(text[cursor:])
+	return out.String()
 }
