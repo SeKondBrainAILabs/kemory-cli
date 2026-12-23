@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -768,5 +769,169 @@ func TestRedactQuotedValueExactOutput(t *testing.T) {
 				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
+	}
+}
+
+// Fake PuTTY key material only: the repo is public.
+var (
+	ppkPublic = "AAAAB3NzaC1yc2EAAAADAQAB"
+	ppkLine   = "AAAAgQC" + strings.Repeat("q", 57)
+	ppkLast   = "Zz9Yy8Xx"
+
+	ppkPrefixes = []string{"", "  ", strings.Repeat(" ", 8), strings.Repeat(" ", 40), "\t", "> ", "# ", "// ", "- ",
+		"* ", " * ", "| ", "    | ", ";; ", "-- ", "% ", "1: "}
+	// LF, CRLF, single-escaped (JSON in a prompt) and double-escaped (JSON in
+	// JSON) \n and \r\n.
+	ppkEOLs = []string{"\n", "\r\n", `\n`, `\r\n`, `\\n`, `\\r\\n`}
+)
+
+type ppkKey struct {
+	version        string
+	encrypted, mac bool
+	eol, prefix    string
+}
+
+func (k ppkKey) String() string {
+	encryption := "none"
+	if k.encrypted {
+		encryption = "aes256-cbc"
+	}
+	lines := []string{
+		"PuTTY-User-Key-File-" + k.version + ": ssh-rsa",
+		"Encryption: " + encryption,
+		"Comment: k",
+		"Public-Lines: 1",
+		ppkPublic,
+	}
+	if k.encrypted {
+		lines = append(lines, "Key-Derivation: Argon2id", "Argon2-Memory: 8192",
+			"Argon2-Passes: 13", "Argon2-Parallelism: 1",
+			"Argon2-Salt: "+strings.Repeat("ab", 16))
+	}
+	lines = append(lines, "Private-Lines: 3", ppkLine, ppkLine, ppkLast)
+	if k.mac {
+		n := 40
+		if k.version == "3" {
+			n = 64
+		}
+		lines = append(lines, "Private-MAC: "+strings.Repeat("0", n))
+	}
+	return k.prefix + strings.Join(lines, k.eol+k.prefix)
+}
+
+// wantPuttyRedacted fails unless the private lines and the MAC are gone, and
+// got holds n public lines, n placeholders and n copies of tail.
+func wantPuttyRedacted(t *testing.T, got string, n int, tail string) {
+	t.Helper()
+	for _, gone := range []string{ppkLine, ppkLast, "Private-MAC"} {
+		if strings.Contains(got, gone) {
+			t.Errorf("still holds %q: %q", gone, got)
+		}
+	}
+	for _, kept := range []string{ppkPublic, placeholder, tail} {
+		if c := strings.Count(got, kept); c != n {
+			t.Errorf("holds %q %d times, want %d: %q", kept, c, n, got)
+		}
+	}
+}
+
+func TestRedactRemovesPuttyPrivateLines(t *testing.T) {
+	public := "PuTTY-User-Key-File-3: ssh-rsa\nPublic-Lines: 1\nAAAAB3NzaC1yc2E\n"
+	for _, c := range []struct{ name, in, want string }{
+		{"key with MAC", public + "Private-Lines: 2\nAAAAgQDabcdefghijkl\nAAAAgQDmnopqrstuvwx\nPrivate-MAC: 0123abcd\nthanks",
+			public + "[REDACTED]\nthanks"},
+		{"v1 hash", "Private-Lines: 1\nZz9Yy8Xx\nPrivate-Hash: 0123abcd", "[REDACTED]"},
+		{"no MAC, CRLF", "Private-Lines: 2\r\nAAA\r\nBBB\r\nkeep", "[REDACTED]\r\nkeep"},
+		{"cut off", "Private-Lines: 3\nAAA", "[REDACTED]"},
+		{"zero lines", "Private-Lines: 0\nkeep", "[REDACTED]\nkeep"},
+		{"escaped", `{"k":"Private-Lines: 1\nAAA\nPrivate-MAC: 0f"}`, `{"k":"[REDACTED]"}`},
+		{"quoted reply", "> Private-Lines: 1\n> AAA\n> Private-MAC: 0f", "> [REDACTED]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestRedactRemovesEveryPuttyKeyVersion(t *testing.T) {
+	for _, c := range []struct {
+		name, tail string
+		key        ppkKey
+		sep        string
+	}{
+		{"v3", " thanks", ppkKey{version: "3", mac: true, eol: "\n"}, ""},
+		{"v3 encrypted", " thanks", ppkKey{version: "3", encrypted: true, mac: true, eol: "\n"}, ""},
+		{"v2", " thanks", ppkKey{version: "2", mac: true, eol: "\n"}, ""},
+		{"v3 truncated", "what is wrong?", ppkKey{version: "3", eol: "\n"}, "\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := Redact("help: " + c.key.String() + c.sep + c.tail)
+			wantPuttyRedacted(t, got, 1, c.tail)
+			if c.key.encrypted && !strings.Contains(got, "Argon2-Salt: ") {
+				t.Errorf("lost the Argon2-Salt line: %q", got)
+			}
+		})
+	}
+}
+
+// What a paste puts in front of each line (indent, quote, list or comment
+// marker, line number) does not hide the body.
+func TestRedactRemovesPuttyKeysUnderAnyLinePrefix(t *testing.T) {
+	for _, eol := range ppkEOLs {
+		for _, mac := range []bool{true, false} {
+			var keys []string
+			tail := "what is wrong?"
+			if mac {
+				tail = " thanks"
+			}
+			for _, p := range ppkPrefixes {
+				after := tail
+				if !mac {
+					after = eol + p + tail
+				}
+				keys = append(keys, ppkKey{version: "3", mac: mac, eol: eol, prefix: p}.String()+after)
+			}
+			t.Run(fmt.Sprintf("eol %q mac %v", eol, mac), func(t *testing.T) {
+				wantPuttyRedacted(t, Redact("help: "+strings.Join(keys, eol)), len(ppkPrefixes), tail)
+			})
+		}
+	}
+}
+
+// Blank lines, empty or holding spaces, do not use up the header's line count.
+func TestRedactRemovesDoubleSpacedPuttyKeys(t *testing.T) {
+	for _, eol := range ppkEOLs {
+		for _, gap := range []string{eol + eol, eol + "  " + eol} {
+			t.Run(fmt.Sprintf("%q", gap), func(t *testing.T) {
+				key := ppkKey{version: "3", mac: true, eol: gap}
+				got := Redact("help: " + key.String() + gap + "what is wrong?")
+				wantPuttyRedacted(t, got, 1, "what is wrong?")
+			})
+		}
+	}
+}
+
+// The pass takes the header's N lines whatever they hold, so prose and a paste
+// cut off mid-body lose more than the key, but no more than N lines.
+func TestRedactPuttyLineCountOverreachIsBounded(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"prose", "set Private-Lines: 2 in the header\nnext line\nthird\nfourth line", "set [REDACTED]\nfourth line"},
+		{"cut off", "help: Private-Lines: 3\n" + ppkLine + "\nwhat is wrong?\nmore\nkeep this", "help: [REDACTED]\nkeep this"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestRedactKeepsTextWithoutAPuttyLineCount(t *testing.T) {
+	for _, in := range []string{"Private-Lines: 1234\nkeep", "Private-Lines: many\nkeep"} {
+		if got := Redact(in); got != in {
+			t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
+		}
 	}
 }
