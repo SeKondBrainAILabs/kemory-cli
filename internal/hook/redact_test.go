@@ -985,6 +985,10 @@ func TestRedactRemovesNestedJSONSecretsAtEveryDepth(t *testing.T) {
 		{"basic header", object{"Authorization": "Basic " + basicCred}, basicCred},
 		{"cut-off PEM", object{"key": "-----BEGIN RSA " + "PRIVATE KEY-----\n" + body}, body},
 		{"PuTTY", object{"ppk": ppk}, ppkLast},
+		// A tab shows as \t once the text is in a JSON string.
+		{"tab-indented cut-off PEM", object{"key": "-----BEGIN RSA " + "PRIVATE KEY-----\n\t" + body}, body},
+		{"PuTTY with a tab before the count", object{"ppk": strings.Replace(ppk, ": 2", ":\t2", 1)}, ppkLast},
+		{"PuTTY with a tab on a blank line", object{"ppk": strings.Replace(ppk, ppkLine, ppkLine+"\r\n\t", 1)}, ppkLast},
 		// The message has quotes of its own: one more level of escaping.
 		{"quoted assignment", object{"m": `password="hunter22` + `secret"`}, "hunter22secret"},
 		{"quoted passphrase", object{"m": `{"password": "correct horse ` + `battery"}`}, "battery"},
