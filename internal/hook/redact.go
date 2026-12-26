@@ -114,10 +114,10 @@ var (
 	keyEnd      = regexp.MustCompile(`(?i)^-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	// keyTail is what follows a BEGIN line with no END line (a truncated
 	// paste): base64 runs and PEM/PGP header lines, separated by whitespace or
-	// a literal backslash-r/n from a JSON-escaped key (up to 32 backslashes, see
-	// deepSep). The header names are listed on purpose: a general `Name:` would
-	// eat ordinary lines.
-	keyTail = regexp.MustCompile(`(?i)^(?:(?:[` + wsClass + `]|\\{1,32}[rn])+(?:[A-Za-z0-9+/=]{16,}` +
+	// a literal backslash-r/n/t from a JSON-escaped key (up to 32 backslashes,
+	// see deepSep; the plugin takes r and n only). The header names are listed
+	// on purpose: a general `Name:` would eat ordinary lines.
+	keyTail = regexp.MustCompile(`(?i)^(?:(?:[` + wsClass + `]|\\{1,32}[rnt])+(?:[A-Za-z0-9+/=]{16,}` +
 		`|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]*))*`)
 )
 
@@ -128,7 +128,8 @@ var (
 // CR, LF, CRLF or a backslash-r/n escaped with up to 32 backslashes (JSON
 // nested in JSON, see deepSep). Up to 8 blank lines (spaces or tabs only)
 // after a break are part of it, so a double-spaced paste does not spend the
-// count on blank lines. The public lines, Comment and Argon2 headers are not
+// count on blank lines. A tab may also show as backslash-t (the plugin takes a
+// real tab only). The public lines, Comment and Argon2 headers are not
 // secret and stay. The plugin's limits apply:
 //   - a header that is missing or states fewer lines than the body leaks the
 //     rest;
@@ -137,15 +138,16 @@ var (
 //   - a paste cut off mid-body, or prose saying 'Private-Lines: N', loses the
 //     rest of that line and the next N lines (or the rest of the text).
 const (
+	puttySpace  = `(?:[ \t]|\\+t)`
 	puttyEOL    = `(?:\r?\n|(?:\\{1,32}r)?\\{1,32}n|\\{1,32}r|\r)`
-	puttyBreaks = puttyEOL + `(?:[ \t]{0,64}` + puttyEOL + `){0,8}`
+	puttyBreaks = puttyEOL + `(?:` + puttySpace + `{0,64}` + puttyEOL + `){0,8}`
 )
 
 var (
-	puttyHeader = regexp.MustCompile(`(?i)Private-Lines:[ \t]*(\d{1,3})\b`)
+	puttyHeader = regexp.MustCompile(`(?i)Private-Lines:` + puttySpace + `*(\d{1,3})\b`)
 	puttyBreak  = regexp.MustCompile(puttyBreaks)
 	// puttyMAC is anchored: it is matched only right after the last body line.
-	puttyMAC = regexp.MustCompile(`(?i)^` + puttyBreaks + `[^\r\n]{0,64}?Private-(?:MAC|Hash):[ \t]*[0-9a-f]{0,128}`)
+	puttyMAC = regexp.MustCompile(`(?i)^` + puttyBreaks + `[^\r\n]{0,64}?Private-(?:MAC|Hash):` + puttySpace + `*[0-9a-f]{0,128}`)
 )
 
 // keyScanRunes caps the scan for an END line per BEGIN line (a 4096-bit RSA
