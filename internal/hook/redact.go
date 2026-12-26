@@ -21,7 +21,10 @@ import (
 // commit 9751203c, its AUTH_BASIC pattern from commit 009131ee, its SUFFIXED
 // pattern from commit f91cb31, the quoted-value branch of SECRET from commit
 // 900dd20, its '=>' separator from commit 0bed736 and its PuTTY pass
-// (_redact_ppk) from commits f58c8c7 and 0bed736; keep the two in step.
+// (_redact_ppk) from commits f58c8c7 and 0bed736. Its redaction of JSON nested
+// inside JSON strings (DEEP_SECRET, DEEP_SUFFIXED, the escapes before sk- and
+// authorization, and the longer backslash runs) is from commit 1802ea1. Keep
+// the two in step.
 // Python's re engine and Go's RE2 differ in a few places, handled like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
@@ -30,10 +33,12 @@ import (
 //     check on the previous rune in authBasicSpans, its lookaheads are the
 //     separator branch before "basic" and the shape check in
 //     basicCredentialShaped, and authBasicSpans scans the way finditer does.
-//   - RE2 rejects repeat counts above 1000, and a pattern that fails to
-//     compile panics at package init, which would break every kemory command.
-//     The plugin's private-key scan is capped at 16384 characters, so it is
-//     written in code (redactKeyBlocks), counting characters, not bytes.
+//   - RE2 rejects repeat counts above 1000, nested counts multiplied, and a
+//     pattern that fails to compile panics at package init, which would break
+//     every kemory command. The plugin's private-key scan is capped at 16384
+//     characters, so it is written in code (redactKeyBlocks), counting
+//     characters, not bytes. deepWS has no cap: the plugin's would exceed the
+//     limit, and RE2 matches in linear time without one.
 //   - Python's \s and \w are Unicode, Go's are ASCII. wsClass and wordClass
 //     list the same characters as Python's, so a no-break or em space between
 //     a keyword and its value does not let the value through.
@@ -53,7 +58,27 @@ const (
 	wsClass = `\t\n\v\f\r\x1c-\x1f\x85\p{Z}`
 	// wordClass is the body of a character class equal to Python's \w.
 	wordClass = `\p{L}\p{N}_`
+	// afterEscape matches the end of an escape: \n, \r, \t or \uXXXX from JSON,
+	// or a percent-escape (%3D). Its last character can be a letter, so \b or a
+	// letter check alone refuses a name that follows it.
+	afterEscape = `\\[nrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}`
 )
+
+// The separator of JSON nested inside JSON strings: each level adds backslashes
+// before a quote, and a line break or tab shows as \n, \r or \t. The cap is 32
+// because a quote has 1, 3, 7, 15 and 31 backslashes at levels 0 to 4 when the
+// logged text has its own quotes. deepSecret and deepSuffixed are their own
+// patterns, unioned in Redact: widened inside secret, the separator let an
+// escaped name earlier on a line swallow a later password= and leak its value.
+const (
+	deepWS  = `(?:[` + wsClass + `]|\\+[nrt])*`
+	deepSep = `\\{0,32}["']?` + deepWS + `[:=]>?` + deepWS + `\\{0,32}`
+)
+
+// secretKeyword is the names that secret and deepSecret look for.
+const secretKeyword = `(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
+	`|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key` +
+	`|secret|password|passwd|pwd)`
 
 // secret matches credential-shaped text. A keyword alone is not enough:
 // developer conversations say "token" and "secret" constantly, so a keyword
@@ -68,12 +93,13 @@ const (
 // is redacted too: a missed password is worse. A quoted value runs to its
 // closing quote, spaces included (a passphrase), and the closing quote is
 // redacted with it, as in redact.py; an unquoted one stops at whitespace.
-var secret = regexp.MustCompile(`(?i)((?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token` +
-	`|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key` +
-	`|secret|password|passwd|pwd)\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*(?:\\?"[^"\n]{6,256}"|\\?'[^'\n]{6,256}'|\\?["']?[^` + wsClass + `"',;}]{6,})` +
+var secret = regexp.MustCompile(`(?i)(` + secretKeyword + `\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*(?:\\?"[^"\n]{6,256}"|\\?'[^'\n]{6,256}'|\\?["']?[^` + wsClass + `"',;}]{6,})` +
 	`|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}` +
 	`|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}` +
 	`|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
+
+// deepSecret is secret's keyword assignment in nested JSON (see deepSep).
+var deepSecret = regexp.MustCompile(`(?i)` + secretKeyword + deepSep + `(?:` + suffixedValue + `)`)
 
 // A private key is secret in its body, not its header, so redactKeyBlocks takes
 // the whole block, BEGIN line to END line (PEM, OpenSSH and PGP), as its own
@@ -88,9 +114,10 @@ var (
 	keyEnd      = regexp.MustCompile(`(?i)^-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	// keyTail is what follows a BEGIN line with no END line (a truncated
 	// paste): base64 runs and PEM/PGP header lines, separated by whitespace or
-	// a literal backslash-n from a JSON-escaped key. The header names are
-	// listed on purpose: a general `Name:` would eat ordinary lines.
-	keyTail = regexp.MustCompile(`(?i)^(?:(?:[` + wsClass + `]|\\[rn])+(?:[A-Za-z0-9+/=]{16,}` +
+	// a literal backslash-r/n from a JSON-escaped key (up to 32 backslashes, see
+	// deepSep). The header names are listed on purpose: a general `Name:` would
+	// eat ordinary lines.
+	keyTail = regexp.MustCompile(`(?i)^(?:(?:[` + wsClass + `]|\\{1,32}[rn])+(?:[A-Za-z0-9+/=]{16,}` +
 		`|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]*))*`)
 )
 
@@ -98,10 +125,11 @@ var (
 // body. The file states the body's length, so redactPuTTY takes the header, the
 // next N lines whatever their prefix (indent, '> ', '- ', '// ', line numbers),
 // and the Private-MAC (Private-Hash in v1) line if it follows. A line break is
-// CR, LF, CRLF or a single- or double-escaped backslash-r/n. Up to 8 blank
-// lines (spaces or tabs only) after a break are part of it, so a double-spaced
-// paste does not spend the count on blank lines. The public lines, Comment and
-// Argon2 headers are not secret and stay. The plugin's limits apply:
+// CR, LF, CRLF or a backslash-r/n escaped with up to 32 backslashes (JSON
+// nested in JSON, see deepSep). Up to 8 blank lines (spaces or tabs only)
+// after a break are part of it, so a double-spaced paste does not spend the
+// count on blank lines. The public lines, Comment and Argon2 headers are not
+// secret and stay. The plugin's limits apply:
 //   - a header that is missing or states fewer lines than the body leaks the
 //     rest;
 //   - lines joined by anything else (such as <br>) are one line;
@@ -109,7 +137,7 @@ var (
 //   - a paste cut off mid-body, or prose saying 'Private-Lines: N', loses the
 //     rest of that line and the next N lines (or the rest of the text).
 const (
-	puttyEOL    = `(?:\r?\n|(?:\\{1,2}r)?\\{1,2}n|\\{1,2}r|\r)`
+	puttyEOL    = `(?:\r?\n|(?:\\{1,32}r)?\\{1,32}n|\\{1,32}r|\r)`
 	puttyBreaks = puttyEOL + `(?:[ \t]{0,64}` + puttyEOL + `){0,8}`
 )
 
@@ -129,8 +157,9 @@ const keyScanRunes = 16384
 // takes the union of both patterns' matches: as a branch inside secret it won
 // the leftmost match and swallowed a following password=/token=, JWT or PEM
 // header, leaking the value. The \b keeps words like task-... and disk-...
-// from matching.
-var skDashed = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{16,}`)
+// from matching; the key still matches right after an escape (see afterEscape).
+// Only group 1, the key, is redacted.
+var skDashed = regexp.MustCompile(`(?i)(?:\b|` + afterEscape + `)(sk-[A-Za-z0-9_-]{16,})`)
 
 // A bearer token is RFC 6750's b64token: letters, digits and - . _ ~ + /, then
 // optional '=' padding. It is its own pattern, unioned in Redact, for the
@@ -152,10 +181,9 @@ var (
 
 	// A Stripe secret or restricted key, live or test. No lowercase letter may
 	// sit right before it, so risk_test_... and task_test_... identifiers stay.
-	// The key still matches after a JSON escape (\n, \r, \t, \uXXXX) or a
-	// percent-escape (%3D, %3d), whose last character can be a lowercase
-	// letter. Only group 1, the key, is redacted.
-	stripeKey = regexp.MustCompile(`(?:^|[^a-z]|\\[nrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2})` +
+	// The key still matches right after an escape (see afterEscape). Only
+	// group 1, the key, is redacted.
+	stripeKey = regexp.MustCompile(`(?:^|[^a-z]|` + afterEscape + `)` +
 		`([sr]k_(?:live|test)_[A-Za-z0-9]{20,})`)
 
 	// A Google API key: AIza and 35 more characters.
@@ -178,7 +206,9 @@ var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsCla
 // authBasic matches the credential of an "Authorization: Basic <credential>"
 // header, which is base64 of user:password and so decodes to a plaintext
 // password. The header name is authorization in any case and any spelling that
-// ends in it (Proxy-Authorization, HTTP_AUTHORIZATION). It may be separated
+// ends in it (Proxy-Authorization, HTTP_AUTHORIZATION), also right after an
+// escape (see afterEscape). A quote may have up to 32 backslashes before it
+// (JSON nested in JSON, see deepSep). The name may be separated
 // from the scheme by ':', '=' or '=>', with quotes, JSON escapes and a
 // closing ']' between (a header map, setRequestProperty("N", "Basic ..."),
 // proxy_set_header N "Basic ..."). Only group 1, the credential, is redacted,
@@ -189,7 +219,7 @@ var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsCla
 // <credentials>, {token}), not a credential. Match with authBasicSpans, not FindAll: it adds the letter
 // check and the shape check, which RE2 cannot express.
 var authBasic = regexp.MustCompile(`(?i)authorization` +
-	`(?:(?:\\?["']?\]?[ \t]{0,16}[:=]>?|\\?["'][ \t]{0,16},)[ \t]{0,16}\\?["']?|[ \t]{1,16}\\?["'])` +
+	`(?:(?:\\{0,32}["']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["'][ \t]{0,16},)[ \t]{0,16}\\{0,32}["']?|[ \t]{1,16}\\{0,32}["'])` +
 	`basic[ \t]{1,16}` +
 	`([^` + wsClass + `"'\\,;$<{][^` + wsClass + `"'\\,;]{5,511})`)
 
@@ -199,11 +229,16 @@ var (
 	asciiLetter = regexp.MustCompile(`(?i)^[a-z]$`)
 	// wsRune holds one character of wsClass.
 	wsRune = regexp.MustCompile(`^[` + wsClass + `]$`)
+	// endsInEscape reports whether text ends in an escape.
+	endsInEscape = regexp.MustCompile(`(?i)(?:` + afterEscape + `)$`)
 )
 
 // basicRunes caps the credential run that basicCredentialShaped looks at: the
 // plugin's lookahead reaches 512 characters in and then up to 511 further.
 const basicRunes = 1023
+
+// escapeBytes is the length of the longest escape, \uXXXX.
+const escapeBytes = 6
 
 // authBasicSpans returns the credential span of each authBasic match, scanning
 // the way Python's finditer does. After a kept match the scan resumes at its
@@ -220,10 +255,13 @@ func authBasicSpans(text string) [][2]int {
 			break
 		}
 		start, credStart, credEnd := pos+m[0], pos+m[2], pos+m[3]
-		// A letter right before "authorization" makes it part of a longer word.
-		// The previous rune is read from the whole text, not from text[pos:].
+		// A letter right before "authorization" makes it part of a longer word,
+		// unless it ends an escape. Both checks read the whole text, not
+		// text[pos:].
 		_, size := utf8.DecodeLastRuneInString(text[:start])
-		if (size == 0 || !asciiLetter.MatchString(text[start-size:start])) && basicCredentialShaped(text[credStart:]) {
+		ownWord := size == 0 || !asciiLetter.MatchString(text[start-size:start]) ||
+			endsInEscape.MatchString(text[max(0, start-escapeBytes):start])
+		if ownWord && basicCredentialShaped(text[credStart:]) {
 			spans = append(spans, [2]int{credStart, credEnd})
 			pos += m[1]
 			continue
@@ -267,7 +305,8 @@ func basicCredentialShaped(s string) bool {
 // DB_PASSWORD_PROD=..., SECRET_KEY_BASE=... or GITHUB_TOKEN_RO=..., which
 // secret misses because only "_" "-" and letters-then-separator may follow its
 // keyword. It mirrors SUFFIXED in redact.py (kemory-plugin commit f91cb31, with
-// the '=>' separator of commit 0bed736). It is its own pattern, unioned in
+// the '=>' separator of commit 0bed736); deepSuffixed is the same with the
+// nested-JSON separator, deepSep. Each is its own pattern, unioned in
 // Redact, and not a branch of secret: secret is case-insensitive, and the
 // plugin keeps token_count: 123456 and db_password_prod=... as config. The
 // keywords and the suffix are therefore upper-case only, with no (?i).
@@ -279,18 +318,27 @@ func basicCredentialShaped(s string) bool {
 // Python's optional '\' and '>' of the separator backtrack into the value
 // when the digits follow them, so TOKEN_X=\123456 and TOKEN_COUNT=>123456 are
 // redacted there: the rejection does not apply when the byte before the value
-// is '\' or '>'. After a rejection the scan resumes one character past the
-// match start, as finditer does.
+// is '\' or '>'. deepSep backtracks into an escaped line break the same way, so
+// the rejection does not apply after \n, \r or \t either. After a rejection the
+// scan resumes one character past the match start, as finditer does.
 const (
 	suffixedSuffix = `(?:[0-9]{1,4}(?:_[A-Z0-9]{1,16}){0,6}|(?:_[A-Z0-9]{1,16}){1,6})`
 	suffixedSep    = `\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*\\?`
 	suffixedValue  = `"[^"\n]{6,256}"|'[^'\n]{6,256}'|["']?[^` + wsClass + `"',;}]{6,}`
 )
 
-var suffixed = regexp.MustCompile(`(API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)` + suffixedSuffix + suffixedSep +
-	`(` + suffixedValue + `)` +
-	`|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)` + suffixedSuffix + suffixedSep +
-	`(?:` + suffixedValue + `)`)
+var (
+	suffixed     = suffixedPattern(suffixedSep)
+	deepSuffixed = suffixedPattern(deepSep)
+)
+
+// suffixedPattern builds the suffixed-name pattern around a separator.
+func suffixedPattern(sep string) *regexp.Regexp {
+	return regexp.MustCompile(`(API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)` + suffixedSuffix + sep +
+		`(` + suffixedValue + `)` +
+		`|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)` + suffixedSuffix + sep +
+		`(?:` + suffixedValue + `)`)
+}
 
 // digitsOnly reports whether s is 1-64 ASCII digits and nothing else.
 func digitsOnly(s string) bool {
@@ -305,21 +353,29 @@ func digitsOnly(s string) bool {
 	return true
 }
 
-// suffixedSpans returns the span of each kept suffixed match, scanning the way
-// Python's finditer does: after a kept match at its end, after a rejected one
-// one byte past its start. FindAll cannot do the second.
-func suffixedSpans(text string) [][2]int {
+// afterLineEscape reports whether s ends in \n, \r or \t.
+func afterLineEscape(s string) bool {
+	n := len(s)
+	return n >= 2 && s[n-2] == '\\' && strings.IndexByte("nrt", s[n-1]) >= 0
+}
+
+// suffixedSpans returns the span of each kept match of p, which is suffixed or
+// deepSuffixed, scanning the way Python's finditer does: after a kept match at
+// its end, after a rejected one one byte past its start. FindAll cannot do the
+// second.
+func suffixedSpans(p *regexp.Regexp, text string) [][2]int {
 	var spans [][2]int
 	pos := 0
 	for pos < len(text) {
-		m := suffixed.FindStringSubmatchIndex(text[pos:])
+		m := p.FindStringSubmatchIndex(text[pos:])
 		if m == nil {
 			break
 		}
 		start, end := pos+m[0], pos+m[1]
 		if m[2] >= 0 {
 			valStart := pos + m[4]
-			if digitsOnly(text[valStart:pos+m[5]]) && text[valStart-1] != '\\' && text[valStart-1] != '>' {
+			if digitsOnly(text[valStart:pos+m[5]]) && text[valStart-1] != '\\' && text[valStart-1] != '>' &&
+				!afterLineEscape(text[:valStart]) {
 				pos = start + 1
 				continue
 			}
@@ -335,24 +391,26 @@ const placeholder = "[REDACTED]"
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
 	// Private keys go first, as their own passes: BEGIN/END blocks, then PuTTY
-	// private lines. Then the union of the matches of secret, bearer, skDashed
-	// and the four vendor key patterns, and the password group of urlPassword
-	// and the credential group of authBasic, and the kept matches of suffixed.
-	// Overlapping spans merge into one placeholder.
+	// private lines. Then the union of the matches of secret, deepSecret, bearer
+	// and three vendor key patterns, the key group of skDashed and stripeKey,
+	// the password group of urlPassword, the credential group of authBasic, and
+	// the kept matches of suffixed and deepSuffixed. Overlapping spans merge into
+	// one placeholder.
 	text = redactPuTTY(redactKeyBlocks(text))
 	var spans [][2]int
-	for _, p := range []*regexp.Regexp{secret, bearer, skDashed, githubPAT, googleAPIKey, gitlabPAT} {
+	for _, p := range []*regexp.Regexp{secret, deepSecret, bearer, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
 			spans = append(spans, [2]int{m[0], m[1]})
 		}
 	}
-	for _, p := range []*regexp.Regexp{stripeKey, urlPassword} {
+	for _, p := range []*regexp.Regexp{skDashed, stripeKey, urlPassword} {
 		for _, m := range p.FindAllStringSubmatchIndex(text, -1) {
 			spans = append(spans, [2]int{m[2], m[3]})
 		}
 	}
 	spans = append(spans, authBasicSpans(text)...)
-	spans = append(spans, suffixedSpans(text)...)
+	spans = append(spans, suffixedSpans(suffixed, text)...)
+	spans = append(spans, suffixedSpans(deepSuffixed, text)...)
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i][0] != spans[j][0] {
 			return spans[i][0] < spans[j][0]

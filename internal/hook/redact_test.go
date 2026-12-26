@@ -1,6 +1,8 @@
 package hook
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -28,15 +30,16 @@ func wantRedacted(t *testing.T, in string, gone ...string) {
 	}
 }
 
-func TestRedactRemovesSecretShapes(t *testing.T) {
-	awsSecret := "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY"
-	skKeys := []string{
+// Fake vendor and project keys, built by concatenation.
+var (
+	awsSecret = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY"
+	skKeys    = []string{
 		"sk-ant-" + "api03-" + strings.Repeat("Ab1", 30) + "-xyzAA",
 		"sk-proj-" + strings.Repeat("Q7x", 20),
 		"sk-" + "svcacct-" + strings.Repeat("Zz9_", 10),
 		"sk-" + strings.Repeat("A1b2", 5) + "-tail_" + strings.Repeat("B", 8),
 	}
-	vendorKeys := []string{
+	vendorKeys = []string{
 		"github_pat_" + "A1b2C3d4E5f6G7h8I9j0K1" + "_" + strings.Repeat("x9Y", 20),
 		"sk_live_" + "51H" + strings.Repeat("q", 30),
 		"rk_live_" + strings.Repeat("R7", 15),
@@ -45,7 +48,45 @@ func TestRedactRemovesSecretShapes(t *testing.T) {
 		"AIza" + "SyA" + strings.Repeat("b_-9", 8),
 		"glpat-" + "abcdefghij1234567890",
 	}
+)
 
+// A quoted key has its closing quote between the keyword and the
+// separator. The fourth line is JSON-escaped text.
+var quotedKeySecrets = []struct{ in, value string }{
+	{`{"api_key": "kmy_live_9f8e7d6c5b4a3210"}`, "kmy_live_9f8e7d6c5b4a3210"},
+	{`{"password": "Tr0ub4dor-and-3"}`, "Tr0ub4dor-and-3"},
+	{`'access_token': 'q8Zr2LmN0pX4vB7cW1'`, "q8Zr2LmN0pX4vB7cW1"},
+	{`{\"api_key\": \"kmy_live_9f8e7d6c5b4a3210\"}`, "kmy_live_9f8e7d6c5b4a3210"},
+	{`"db_password" : "Tr0ub4dor-and-3"`, "Tr0ub4dor-and-3"},
+}
+
+// '=>' assigns in PHP arrays, Ruby hashes (symbol and string keys, and
+// Hash#inspect output with no spaces) and Perl's fat comma. The last line
+// is JSON-escaped text.
+var fatArrowSecrets = []struct{ in, value string }{
+	{`$db = ['password' => 'Tr0ub4dor-and-3'];`, "Tr0ub4dor-and-3"},
+	{`{ :api_key => "kmy_live_9f8e7d6c5b4a3210" }`, "kmy_live_9f8e7d6c5b4a3210"},
+	{`{"access_token"=>"q8Zr2LmN0pX4vB7cW1"}`, "q8Zr2LmN0pX4vB7cW1"},
+	{"password => hunter2supersecret", "hunter2supersecret"},
+	{`{\"secret\" => \"q8Zr2LmN0pX4vB7cW1\"}`, "q8Zr2LmN0pX4vB7cW1"},
+}
+
+// Environment-style names that end in KEY, and passwords in URLs.
+var envAndURLSecrets = []struct{ in, value string }{
+	{"export AWS_SECRET_ACCESS_KEY=" + awsSecret, awsSecret},
+	{"DATABASE_URL=postgres://app:" + "S3cretPassw0rd@db.internal:5432/app", "S3cretPassw0rd"},
+	{"SECRET_KEY=" + "django-insecure-" + "abcdef123", "django-insecure-abcdef123"},
+	{"JWT_SECRET_SIGNING_KEY=" + "abcdef" + "123456", "abcdef123456"},
+	{"PRIVATE_KEY=" + "0xabcdef" + "0123456789", "0xabcdef0123456789"},
+	{"AccountName=x;AccountKey=" + "abc123" + "def456==;", "abc123def456"},
+	{"redis://:" + "hunter2pass@cache:6379/0", "hunter2pass"},
+	{"postgres://app:p@ss@db/app", "p@ss"},
+	{"postgres://user@myserver:" + "S3cretPassw0rd" + "@myserver.postgres.database.azure.com:5432/db", "S3cretPassw0rd"},
+	{"https://me@example.com:" + "ghtoken123456@git.example.com/repo.git", "ghtoken123456"},
+	{`{"aws_secret_access_key": "` + awsSecret + `"}`, awsSecret},
+}
+
+func TestRedactRemovesSecretShapes(t *testing.T) {
 	type secretCase struct {
 		name, in string
 		gone     []string
@@ -81,45 +122,15 @@ func TestRedactRemovesSecretShapes(t *testing.T) {
 		cases = append(cases, secretCase{"stripe key after " + escape, "url ?q=key" + escape + vendorKeys[1], []string{vendorKeys[1][len(vendorKeys[1])-12:]}})
 	}
 
-	// A quoted key has its closing quote between the keyword and the
-	// separator. The fourth line is JSON-escaped text.
-	for _, c := range []struct{ in, value string }{
-		{`{"api_key": "kmy_live_9f8e7d6c5b4a3210"}`, "kmy_live_9f8e7d6c5b4a3210"},
-		{`{"password": "Tr0ub4dor-and-3"}`, "Tr0ub4dor-and-3"},
-		{`'access_token': 'q8Zr2LmN0pX4vB7cW1'`, "q8Zr2LmN0pX4vB7cW1"},
-		{`{\"api_key\": \"kmy_live_9f8e7d6c5b4a3210\"}`, "kmy_live_9f8e7d6c5b4a3210"},
-		{`"db_password" : "Tr0ub4dor-and-3"`, "Tr0ub4dor-and-3"},
-	} {
+	for _, c := range quotedKeySecrets {
 		cases = append(cases, secretCase{"quoted key " + c.in, c.in, []string{c.value}})
 	}
 
-	// '=>' assigns in PHP arrays, Ruby hashes (symbol and string keys, and
-	// Hash#inspect output with no spaces) and Perl's fat comma. The last line
-	// is JSON-escaped text.
-	for _, c := range []struct{ in, value string }{
-		{`$db = ['password' => 'Tr0ub4dor-and-3'];`, "Tr0ub4dor-and-3"},
-		{`{ :api_key => "kmy_live_9f8e7d6c5b4a3210" }`, "kmy_live_9f8e7d6c5b4a3210"},
-		{`{"access_token"=>"q8Zr2LmN0pX4vB7cW1"}`, "q8Zr2LmN0pX4vB7cW1"},
-		{"password => hunter2supersecret", "hunter2supersecret"},
-		{`{\"secret\" => \"q8Zr2LmN0pX4vB7cW1\"}`, "q8Zr2LmN0pX4vB7cW1"},
-	} {
+	for _, c := range fatArrowSecrets {
 		cases = append(cases, secretCase{"fat arrow " + c.in, c.in, []string{c.value}})
 	}
 
-	// Environment-style names that end in KEY, and passwords in URLs.
-	for _, c := range []struct{ in, value string }{
-		{"export AWS_SECRET_ACCESS_KEY=" + awsSecret, awsSecret},
-		{"DATABASE_URL=postgres://app:" + "S3cretPassw0rd@db.internal:5432/app", "S3cretPassw0rd"},
-		{"SECRET_KEY=" + "django-insecure-" + "abcdef123", "django-insecure-abcdef123"},
-		{"JWT_SECRET_SIGNING_KEY=" + "abcdef" + "123456", "abcdef123456"},
-		{"PRIVATE_KEY=" + "0xabcdef" + "0123456789", "0xabcdef0123456789"},
-		{"AccountName=x;AccountKey=" + "abc123" + "def456==;", "abc123def456"},
-		{"redis://:" + "hunter2pass@cache:6379/0", "hunter2pass"},
-		{"postgres://app:p@ss@db/app", "p@ss"},
-		{"postgres://user@myserver:" + "S3cretPassw0rd" + "@myserver.postgres.database.azure.com:5432/db", "S3cretPassw0rd"},
-		{"https://me@example.com:" + "ghtoken123456@git.example.com/repo.git", "ghtoken123456"},
-		{`{"aws_secret_access_key": "` + awsSecret + `"}`, awsSecret},
-	} {
+	for _, c := range envAndURLSecrets {
 		cases = append(cases, secretCase{"env or url " + c.in, c.in, []string{c.value}})
 	}
 
@@ -937,5 +948,161 @@ func TestRedactKeepsTextWithoutAPuttyLineCount(t *testing.T) {
 		if got := Redact(in); got != in {
 			t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
 		}
+	}
+}
+
+// jsonText is v as the JSON text a program would log. '<', '>' and '&' stay as
+// they are, as in Python's json.dumps, so '=>' is still a separator.
+func jsonText(t *testing.T, v any) string {
+	t.Helper()
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// basicCred is base64 of a fake user and password.
+const basicCred = "YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ="
+
+// A logged line whose body is itself JSON escapes each quote and line break
+// once more per level.
+func TestRedactRemovesNestedJSONSecretsAtEveryDepth(t *testing.T) {
+	body := "MIIEpAIBAAKCAQEA" + strings.Repeat("q", 60)
+	ppk := strings.Join([]string{"Private-Lines: 2", ppkLine, ppkLast, "end"}, "\r\n")
+	sk := skKeys[0]
+	type object = map[string]string
+	for _, c := range []struct {
+		name string
+		obj  object
+		gone string
+	}{
+		{"password", object{"password": "hunter22" + "secret"}, "hunter22secret"},
+		{"passphrase", object{"password": "correct horse " + "battery"}, "battery"},
+		{"suffixed name", object{"DB_PASSWORD_PROD": "long" + "password"}, "longpassword"},
+		{"basic header", object{"Authorization": "Basic " + basicCred}, basicCred},
+		{"cut-off PEM", object{"key": "-----BEGIN RSA " + "PRIVATE KEY-----\n" + body}, body},
+		{"PuTTY", object{"ppk": ppk}, ppkLast},
+		// The message has quotes of its own: one more level of escaping.
+		{"quoted assignment", object{"m": `password="hunter22` + `secret"`}, "hunter22secret"},
+		{"quoted passphrase", object{"m": `{"password": "correct horse ` + `battery"}`}, "battery"},
+		{"quoted suffixed", object{"m": `DB_PASSWORD_PROD="long` + `password"`}, "longpassword"},
+		{"quoted header", object{"m": `{"Authorization": "Basic ` + basicCred + `"}`}, basicCred},
+		{"java header", object{"m": `setRequestProperty("Authorization", "Basic ` + basicCred + `")`}, basicCred},
+		{"nginx header", object{"m": `proxy_set_header Authorization "Basic ` + basicCred + `"`}, basicCred},
+		// The escape before the name ends in a letter: \n, \t.
+		{"header after a line break", object{"m": "GET /\r\nAuthorization: Basic " + basicCred}, basicCred},
+		{"sk key after a line break", object{"m": "keys:\n" + sk}, sk[len(sk)-12:]},
+		{"sk key after a tab", object{"m": "keys:\t" + sk}, sk[len(sk)-12:]},
+		// A line break and an indent between the separator and the value.
+		{"value on the next line", object{"m": "password:\n  hunter22" + "secret"}, "hunter22secret"},
+		{"suffixed value on the next line", object{"m": "DB_PASSWORD_PROD:\r\n    long" + "password"}, "longpassword"},
+	} {
+		text := jsonText(t, c.obj)
+		for depth := range 5 {
+			t.Run(fmt.Sprintf("%s depth %d", c.name, depth), func(t *testing.T) {
+				wantRedacted(t, text, c.gone)
+			})
+			text = jsonText(t, object{"msg": text})
+		}
+	}
+}
+
+// Each row is redacted as plain text; the same row after a line break in a JSON
+// string must be too, one level deep and three.
+func TestRedactRemovesEverySecretTableRowInNestedJSON(t *testing.T) {
+	type row = struct{ in, value string }
+	var rows []row
+	rows = append(rows, quotedKeySecrets...)
+	rows = append(rows, fatArrowSecrets...)
+	rows = append(rows, envAndURLSecrets...)
+	rows = append(rows,
+		row{"DB_PASSWORD_PROD => " + "'Tr0ub4dor-and-3'", "Tr0ub4dor-and-3"},
+		row{"SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3", "a1b2c3a1b2c3a1b2c3"},
+		row{"export GITHUB_TOKEN_RO=" + "ghxabc123abc123abc123", "ghxabc123abc123abc123"},
+		row{"DB_PASSWORD_PROD=" + "hunter2hunter2", "hunter2hunter2"},
+		row{"DB_PASSWORD_PROD=" + "correcthorsebattery", "correcthorsebattery"},
+		row{"DB_PASSWORD_PROD=" + "12345678", "12345678"},
+		row{"GITHUB_TOKEN_READ_ONLY_FOR_CI=" + "abcdef123456", "abcdef123456"},
+		row{"STRIPE_API_KEY_LIVE_EU_WEST_1=" + "abcdef123456", "abcdef123456"},
+		row{"DB_PASSWORD2_PROD=" + "abcdef123456", "abcdef123456"},
+		row{"JWT_SECRET_SIGNING_KEY_X=" + "abcdef123456", "abcdef123456"},
+		row{`DB_PASSWORD_PROD: "` + `longpassword"`, "longpassword"},
+		row{`{"DB_PASSWORD_PROD":"` + `longpassword"}`, "longpassword"},
+		row{`{\"DB_PASSWORD_PROD\":\"` + `longpassword\"}`, "longpassword"},
+	)
+	for _, key := range append(append([]string{}, vendorKeys...), skKeys...) {
+		rows = append(rows, row{key, key[len(key)-12:]})
+	}
+	for _, r := range rows {
+		once := jsonText(t, map[string]string{"msg": "log\n" + r.in})
+		three := jsonText(t, []string{jsonText(t, []string{once})})
+		for level, text := range map[int]string{1: once, 3: three} {
+			t.Run(fmt.Sprintf("level %d %s", level, r.in), func(t *testing.T) {
+				wantRedacted(t, text, r.value)
+			})
+		}
+	}
+}
+
+func TestRedactNestedJSONExactOutput(t *testing.T) {
+	sk := skKeys[0]
+	for _, c := range []struct{ name, in, want string }{
+		{"keyword", `{\\\"password\\\": \\\"hunter22` + `secret\\\"}`, `{\\\"[REDACTED]}`},
+		{"suffixed", `{\\\"DB_PASSWORD_PROD\\\": \\\"long` + `password\\\"}`, `{\\\"DB_[REDACTED]}`},
+		{"header after \\n", `GET /\nAuthorization: Basic ` + basicCred, `GET /\nAuthorization: Basic [REDACTED]`},
+		{"header after \\u", `a\u000aAuthorization: Basic ` + basicCred, `a\u000aAuthorization: Basic [REDACTED]`},
+		{"header after %XX", "q=a%3Dauthorization: basic " + basicCred, "q=a%3Dauthorization: basic [REDACTED]"},
+		// The escape itself stays.
+		{"sk key after \\r", `a\r` + sk, `a\r[REDACTED]`},
+		{"sk key after \\u", `a\u003c` + sk, `a\u003c[REDACTED]`},
+		{"sk key after %XX", "q=a%3d" + sk, "q=a%3d[REDACTED]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// A TOKEN name keeps a value of digits alone when nested too. As in the plugin,
+// digits right after an escaped line break are redacted: its regexp backtracks
+// and takes the escape's letter into the value.
+func TestRedactNestedSuffixedTokenDigitRule(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`{\\\"TOKEN_COUNT\\\": 123456}`, `{\\\"TOKEN_COUNT\\\": 123456}`},
+		{`TOKEN_COUNT\\\":\n123456`, "[REDACTED]"},
+		{`TOKEN_COUNT\\\":\r123456`, "[REDACTED]"},
+		{`TOKEN_COUNT\\\":\t123456`, "[REDACTED]"},
+	} {
+		t.Run(c.in, func(t *testing.T) {
+			if got := Redact(c.in); got != c.want {
+				t.Errorf("Redact(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// The nested separator is its own pattern: widened inside secret, an escaped
+// name earlier on a line would swallow a later password= and leak its value.
+func TestRedactEscapedNameDoesNotHideTheAssignmentAfterIt(t *testing.T) {
+	wantRedacted(t, `\\\"token\\\": \\\"abc... password="hunter22`+`secret"`, "hunter22")
+}
+
+func TestRedactKeepsNestedJSONAndEscapedProse(t *testing.T) {
+	for _, in := range []string{
+		`{\\\"token\\\": null}`,
+		`the \\\"password\\\" field is required`,
+		`\nmulti-task-learning-pipeline-tuning`,
+		`\nxauthorization: basic ` + basicCred,
+	} {
+		t.Run(in, func(t *testing.T) {
+			if got := Redact(in); got != in {
+				t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
+			}
+		})
 	}
 }
