@@ -10,10 +10,12 @@ import (
 
 // The tables below carry the redaction cases of the Kemory plugin's test suite
 // (test/test_hooks.py in kemory-plugin at commit d7f8e2da, plus the BEARER
-// cases from commit 9751203c and the quoted-value cases from commit 900dd20),
-// so a change to one copy of the patterns that the other does not follow fails
-// here. Credential shaped values are built by concatenation, so the source
-// holds no complete key literal.
+// cases from commit 9751203c, the quoted-value cases from commit 900dd20, the
+// Authorization: Token cases from commit 9fb7855, the -u and --user cases from
+// commit f18ae8e and their nested-JSON cases from commit 1802ea1), so a change
+// to one copy of the patterns that the other does not follow fails here.
+// Credential shaped values are built by concatenation, so the source holds no
+// complete key literal.
 
 // wantRedacted fails unless in comes back with a placeholder and none of the
 // fragments that must be gone.
@@ -1108,5 +1110,344 @@ func TestRedactKeepsNestedJSONAndEscapedProse(t *testing.T) {
 				t.Errorf("Redact(%q) = %q, want it unchanged", in, got)
 			}
 		})
+	}
+}
+
+// userPassword is the password in the -u and --user tables.
+const userPassword = "S3cret" + "Passw0rd"
+
+// wantExact fails unless in comes back as want.
+func wantExact(t *testing.T, in, want string) {
+	t.Helper()
+	if got := Redact(in); got != want {
+		t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+	}
+}
+
+// wantOnePlaceholder fails unless in comes back with exactly one placeholder and
+// without gone.
+func wantOnePlaceholder(t *testing.T, in, gone string) {
+	t.Helper()
+	got := Redact(in)
+	if strings.Count(got, placeholder) != 1 || strings.Contains(got, gone) {
+		t.Errorf("Redact(%q) = %q, want one %s and no %q", in, got, placeholder, gone)
+	}
+}
+
+// Only the password of -u, -U, --user and --proxy-user goes, so the flag, the
+// user name and the rest of the command stay readable.
+func TestRedactRemovesUserFlagPasswords(t *testing.T) {
+	const pw = userPassword
+	type row struct{ in, want string }
+	var rows []row
+	for _, c := range []struct{ before, after string }{
+		{"-u admin:", ""},
+		{"--user admin:", ""},
+		{"--user=admin:", ""},
+		{"-uadmin:", ""},
+		{"-u$USER:", ""},
+		{"-u${USER}:", ""},
+		{"-u:", ""},
+		{"-u :", ""},
+		{"-sSu admin:", ""},
+		{"-U proxy:", ""},
+		{"--proxy-user proxy:", ""},
+		{`-u "$USER":`, ""},
+		{`-u "admin":`, ""},
+		{"-u 'admin':", ""},
+		{"-u $USER:", ""},
+		{`-u "admin:`, `"`},
+		{"--user='admin:", "'"},
+	} {
+		rows = append(rows, row{
+			"curl " + c.before + pw + c.after + " https://x.test",
+			"curl " + c.before + placeholder + c.after + " https://x.test",
+		})
+	}
+	rows = append(rows,
+		// Quoted and other values.
+		row{`curl -u "admin:my pass ` + pw + `" x`, `curl -u "admin:[REDACTED]" x`},
+		row{`curl -u admin:"my ` + pw + `" x`, `curl -u admin:[REDACTED] x`},
+		row{`curl -u 'admin':'` + pw + `' x`, `curl -u 'admin':[REDACTED] x`},
+		row{`curl -u "$USER:` + pw + `" x`, `curl -u "$USER:[REDACTED]" x`},
+		row{`curl -u 'admin:$ecret` + pw + `' x`, `curl -u 'admin:[REDACTED]' x`},
+		row{`curl -u admin:a:b@c,d;` + pw + ` x`, `curl -u admin:[REDACTED] x`},
+		row{`curl -u admin:p x`, `curl -u admin:[REDACTED] x`},
+		row{`curl -u"admin:` + pw + `" x`, `curl -u"admin:[REDACTED]" x`},
+		row{`$CURL -u admin:` + pw + ` x.test`, `$CURL -u admin:[REDACTED] x.test`},
+		// Not a uid:gid pair: the user name is abu=1.
+		row{`curl -uabu=1:2 x`, `curl -uabu=1:[REDACTED] x`},
+		// Lists, JSON and escapes.
+		row{`["curl","-u","admin:` + pw + `","x"]`, `["curl","-u","admin:[REDACTED]","x"]`},
+		row{`{"cmd": "curl -u admin:\"my ` + pw + `\" x"}`, `{"cmd": "curl -u admin:[REDACTED] x"}`},
+		row{`a\ncurl -u admin:` + pw + ` x`, `a\ncurl -u admin:[REDACTED] x`},
+		// Any command's -u counts, as in the plugin, so the text after the first
+		// ':' goes from these harmless values too.
+		row{`docker exec -u node:node app`, `docker exec -u node:[REDACTED] app`},
+		row{`rsync -avu host:/srv/app .`, `rsync -avu host:[REDACTED] .`},
+		row{`date -u +%H:%M`, `date -u +%H:[REDACTED]`},
+	)
+	for _, r := range rows {
+		t.Run(r.in, func(t *testing.T) { wantExact(t, r.in, r.want) })
+	}
+
+	// Glued quotes and JSON-escaped text, where the backslashes are literal.
+	for _, in := range []string{
+		`curl -u \"admin\":\"` + pw + `\" x`,
+		`curl -u'$USER:` + pw + `' x`,
+		`-u \"admin:` + pw + ` z\"`,
+		`{"cmd": "curl -u \"$USER\":` + pw + ` x"}`,
+		`curl -u admin:"my\"x ` + pw + `" x`,
+	} {
+		t.Run(in, func(t *testing.T) { wantRedacted(t, in, pw) })
+	}
+}
+
+// Every flag with every user name and quoting, plain and JSON-encoded, then -u,
+// -U, --user and --proxy-user in an argument list.
+func TestRedactRemovesEveryCoveredUserFlagShape(t *testing.T) {
+	const pw = userPassword
+	var lines []string
+	for _, flag := range []string{"-u ", "-u", "-U ", "-sSu ", "--user ", "--user=", "--proxy-user "} {
+		for _, user := range []string{"admin", "a.b+c@corp.test", "$USER", "${USER}", `CORP\admin`, ""} {
+			values := []string{user + ":" + pw}
+			for _, q := range []string{"'", `"`} {
+				values = append(values,
+					q+user+q+":"+pw,
+					user+":"+q+"my "+pw+q,
+					q+user+q+":"+q+"my "+pw+q,
+					q+user+":my "+pw+q)
+			}
+			for _, value := range values {
+				// Not covered: an empty quoted user name glued to the flag.
+				if flag == "-u" && user == "" && (value[0] == '\'' || value[0] == '"') {
+					continue
+				}
+				command := "curl " + flag + value + " x"
+				lines = append(lines, command, jsonText(t, map[string]string{"cmd": command}))
+			}
+		}
+	}
+	for _, q := range []string{"'", `"`} {
+		for _, flag := range []string{"-u", "-U", "--user", "--proxy-user"} {
+			argv := "[" + q + "curl" + q + ", " + q + flag + q + ", " + q + "admin:my " + pw + q + "]"
+			lines = append(lines, argv, jsonText(t, argv))
+		}
+	}
+	for _, line := range lines {
+		wantOnePlaceholder(t, line, pw)
+	}
+	if len(lines) != 760 {
+		t.Errorf("checked %d lines, want 760", len(lines))
+	}
+}
+
+// Each further JSON level adds backslashes before the argument's own quotes: 31
+// of them at the fourth.
+func TestRedactRemovesUserFlagPasswordsInNestedJSON(t *testing.T) {
+	const pw = userPassword
+	for _, line := range []string{
+		`curl -u "admin:` + pw + `" x`,
+		`curl -u "admin":"` + pw + `" x`,
+		`curl -u"admin:` + pw + `" x`,
+		`curl --user="admin:my pass ` + pw + `" x`,
+		`curl -u admin:"my ` + pw + `" x`,
+		`["curl", "-u", "admin:` + pw + `"]`,
+		"[\n  \"curl\",\n  \"-u\",\n  \"admin:" + pw + "\"\n]",
+	} {
+		text := jsonText(t, map[string]string{"m": line})
+		for depth := range 5 {
+			t.Run(fmt.Sprintf("%s depth %d", line, depth), func(t *testing.T) {
+				wantOnePlaceholder(t, text, pw)
+			})
+			text = jsonText(t, map[string]string{"msg": text})
+		}
+	}
+}
+
+func TestRedactRemovesAUserFlagPasswordOfAnyLength(t *testing.T) {
+	wantExact(t, "curl -u admin:"+strings.Repeat("a", 5000)+"tail x", "curl -u admin:[REDACTED] x")
+}
+
+// A flag that is kept or redacted must not hide a password after it.
+func TestRedactUserFlagReferenceDoesNotHideALaterPassword(t *testing.T) {
+	const pw = userPassword
+	for _, c := range []struct{ in, want string }{
+		{"curl -u $U:$P x; curl -u admin:" + pw + " y", "curl -u $U:$P x; curl -u admin:[REDACTED] y"},
+		{"docker run -u 1000:1000 img; curl -u admin:" + pw + " y", "docker run -u 1000:1000 img; curl -u admin:[REDACTED] y"},
+		{"curl -u admin:" + pw + " -U proxy:" + pw + " x", "curl -u admin:[REDACTED] -U proxy:[REDACTED] x"},
+		{"curl -u admin:" + pw + " password=" + "hunter22x", "curl -u admin:[REDACTED] [REDACTED]"},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantExact(t, c.in, c.want) })
+	}
+}
+
+// No password: a bare or empty user, a uid:gid pair, a URL, a variable or
+// placeholder, and text that only names the flag.
+func TestRedactKeepsUserFlagTextWithoutAPassword(t *testing.T) {
+	for _, in := range []string{
+		"curl -u admin https://ci.example.test:8443/api",
+		"curl -u admin: https://x.test",
+		"curl -u: x",
+		"sudo -u postgres psql",
+		"git push -u origin HEAD:main",
+		"systemctl --user status: ok",
+		"curl -u '' https://x.test:8443/a",
+		`curl -u "admin":"" https://x.test`,
+		"docker run -u 1000:1000 img",
+		"docker run -u1000:1000 img",
+		`docker run --user "1000:1000" img`,
+		`docker run --user "$(id -u):$(id -g)" img`,
+		`docker run -u "$(id -u)":"$(id -g)" img`,
+		"docker run -u $(id -u):$(id -g) img",
+		"docker run -u$(id -u):$(id -g) img",
+		"curl -u $USER:$PASS https://x.test",
+		"curl -u$USER:$PASS x",
+		`curl -u "${USER}:${PASS}" https://x.test`,
+		`curl -u "$USER":"$PASS" https://x.test`,
+		`curl -u "$USER:$PASS" https://x.test`,
+		"curl -u <user>:<password> https://x.test",
+		`sqlmap -u "http://site.test/?id=1"`,
+		"ffuf -u https://site.test:8443/FUZZ",
+		"pip install --user git+https://github.com/x/y",
+		`the "-u" option: it sets the user`,
+		"'-u' means: unbuffered output",
+		"-u: the user name",
+		"use -u/--user: name and password",
+		`{"--user": "admin", "x": "y"}`,
+		`["curl","-u","admin","https://x.test:8443"]`,
+		`p.add_argument("--user")  # note: required`,
+		`p.add_argument("-u", "--user", help="login: name")`,
+		"curl -u {user}:{password} x",
+		"run curl -u to authenticate",
+		`curl --user-agent "probe:1.0 beta" x`,
+		"x-u admin:" + "hunter22",
+	} {
+		t.Run(in, func(t *testing.T) { wantExact(t, in, in) })
+	}
+}
+
+func TestRedactKeepsUserFlagReferencesInNestedJSON(t *testing.T) {
+	for _, line := range []string{
+		`curl -u "$USER:$PASS" x`,
+		`curl -u "$USER":"$PASS" x`,
+		`docker run --user "1000:1000" img`,
+		`curl -u "admin" https://x.test:8443`,
+	} {
+		text := jsonText(t, map[string]string{"m": line})
+		for depth := range 5 {
+			t.Run(fmt.Sprintf("%s depth %d", line, depth), func(t *testing.T) { wantExact(t, text, text) })
+			text = jsonText(t, map[string]string{"msg": text})
+		}
+	}
+}
+
+// hexToken has the shape of a Django REST Framework or classic GitHub token.
+const hexToken = "9944b09199c6" + "2bcf9418ad84" + "6dd0e4bbdfc6ee4b"
+
+// Each header name and scheme spelling in each way a program writes a header, 90
+// lines in all. N is the header name, S the scheme and C the credential. Only
+// the value goes, so the rest of each line comes back unchanged.
+func TestRedactRemovesAuthorizationTokenInEveryHeaderForm(t *testing.T) {
+	forms := []string{
+		`N: S C`,
+		`N=S C`,
+		`N: "S C"`,
+		`{"N": "S C"}`,
+		`{\"N\": \"S C\"}`,
+		`conn.setRequestProperty("N", "S C")`,
+		`proxy_set_header N "S C";`,
+		`{'N' => 'S C'}`,
+		`headers['N'] = 'S C'`,
+		"curl -H 'N: S\tC' https://example.test/api",
+	}
+	n := 0
+	for _, form := range forms {
+		for _, name := range []string{"Authorization", "HTTP_AUTHORIZATION", "authorization"} {
+			for _, scheme := range []string{"Token", "token", "TOKEN"} {
+				in := strings.NewReplacer("N", name, "S", scheme, "C", hexToken).Replace(form)
+				n++
+				wantExact(t, in, strings.Replace(in, hexToken, placeholder, 1))
+			}
+		}
+	}
+	if n != 90 {
+		t.Errorf("checked %d lines, want 90", n)
+	}
+}
+
+// Shapes other than hex: mixed case with no digit, user:password, base64
+// padding, the shortest value that goes and one longer than the 512 characters
+// Basic's pattern stops at.
+func TestRedactRemovesEveryAuthorizationTokenShape(t *testing.T) {
+	for _, value := range []string{
+		"YnhveTpR" + "VkhzSXZvZUxz",
+		"admin:" + "hunterhunter",
+		"abcdefghijklmnop" + "==",
+		"abc" + "123",
+		strings.Repeat("A1b2C3", 100) + "tail9",
+	} {
+		t.Run(value[:6], func(t *testing.T) {
+			wantExact(t, "Authorization: Token "+value, "Authorization: Token [REDACTED]")
+		})
+	}
+}
+
+func TestRedactRemovesAuthorizationTokenInNestedJSON(t *testing.T) {
+	type object = map[string]string
+	for _, c := range []struct {
+		name string
+		obj  object
+	}{
+		{"header map", object{"Authorization": "Token " + hexToken}},
+		{"quoted header map", object{"m": `{"Authorization": "Token ` + hexToken + `"}`}},
+		{"header after a line break", object{"m": "GET /\r\nAuthorization: Token " + hexToken}},
+	} {
+		text := jsonText(t, c.obj)
+		for depth := range 5 {
+			t.Run(fmt.Sprintf("%s depth %d", c.name, depth), func(t *testing.T) {
+				wantOnePlaceholder(t, text, hexToken)
+			})
+			text = jsonText(t, object{"msg": text})
+		}
+	}
+}
+
+// A keyword assignment after the scheme or as its value, and a header after a
+// placeholder, still go.
+func TestRedactAuthorizationTokenDoesNotHideTheSecretAfterIt(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{
+			"Authorization: Token " + hexToken + " password=" + "hunter2hunter2",
+			"Authorization: Token [REDACTED] [REDACTED]",
+		},
+		{"Authorization: Token token=" + "ab:cdefghijkl", "Authorization: Token [REDACTED]"},
+		{
+			"Authorization: Token YOUR_TOKEN_HERE then Authorization: Token " + hexToken,
+			"Authorization: Token YOUR_TOKEN_HERE then Authorization: Token [REDACTED]",
+		},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantExact(t, c.in, c.want) })
+	}
+}
+
+// "token" starts ordinary sentences, and placeholders and short values are no
+// credential.
+func TestRedactKeepsAuthorizationTokenProse(t *testing.T) {
+	for _, in := range []string{
+		"Authorization: Token expired: sign in again",
+		"Authorization: token expired: sign in again",
+		"Authorization: token missing/invalid",
+		"Authorization: Token authentication is used",
+		"Authorization: Token YOUR_TOKEN_HERE",
+		"Authorization: Token <token>",
+		"Authorization: Token $TOKEN_VALUE",
+		"Authorization: Token {token}",
+		"Authorization: Token abc12",
+		"Authorization: Token\n" + hexToken,
+		"xauthorization: token " + hexToken,
+		`req.Header.Set("Authorization", "Token "+tok)`,
+	} {
+		t.Run(in, func(t *testing.T) { wantExact(t, in, in) })
 	}
 }
