@@ -5,16 +5,10 @@ Kemory CLI, a Go program. Code lives in `cmd/kemory` and `internal/`.
 
 ## Architecture
 
-Packages form layers and an import may only point down. The full table is in
-`CONTRIBUTING.md#architecture`; in short:
-
-- `cmd/kemory` imports `cli`. Only `cli` wires packages together, and nothing
-  imports `cli`.
-- `bridge` imports `api`, `auth`, `config`, `residency`, `version`.
-- `api` imports `auth`, `config`, `exits`, `residency`, `version`.
-- `auth` imports `config`, `exits`. `hosts` imports `jsonedit`.
-- `config`, `exits`, `hook`, `jsonedit`, `releases`, `render`, `residency`,
-  `ui`, `version` are leaves: pass them what they need as arguments.
+Packages form layers and an import may only point down. The table is in
+`CONTRIBUTING.md#architecture`, and `layering_test.go` fails on an import it
+does not allow. Only `cli` wires packages together; pass a leaf package what it
+needs as arguments.
 
 To add an import the table forbids, change the table in the same PR.
 
@@ -66,7 +60,7 @@ built on `net/http/httptest`. A test that needs the network or the real
   (`make hygiene`) rejects ticket ids, links to internal trackers and internal
   hostnames in any tracked file, including this one. Run it before pushing.
 - **Exit codes are a contract** (`internal/exits`): add new ones, never
-  renumber or reuse.
+  reuse a number.
 - **The credentials file format is shared** with other Kemory clients
   (`internal/config`): add fields, never rename or remove one.
 - **`internal/hook` mirrors the `kemory-plugin` repository.** The capture
