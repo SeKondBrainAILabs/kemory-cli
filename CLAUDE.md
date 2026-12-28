@@ -28,6 +28,10 @@ To add an import the table forbids, change the table in the same PR.
   Run tests with `KEMORY_URL` unset. It does not cover lint, vuln or snapshot.
   It has no `gofmt` on `PATH`: run `scripts/go-restricted.sh fmt ./internal/<pkg>`
   or `.tools/go-<version>/bin/gofmt -l`.
+- On such a network, lint a package that imports only the standard library,
+  such as `internal/hook`, with the golangci-lint release binary from GitHub:
+  take the version in the `Makefile`, check its checksum, put
+  `.tools/go-<version>/bin` on `PATH` and run `golangci-lint run ./internal/hook`.
 - For a base-commit checkout use `git worktree add --detach <dir> <sha>`;
   `git clone --local` into another filesystem fails with "Invalid cross-device link".
 - Keep the patch version in `go.mod`'s `go` line (`go 1.27.5`): with `go 1.27`
@@ -45,6 +49,12 @@ built on `net/http/httptest`. A test that needs the network or the real
   error branches by calling `jsoncObject` or the scanner directly.
 - Before testing a fix, check `git log origin/main` since your merge base for
   commits to the same files: the same bug can be fixed twice in parallel.
+- Test a change to curl redaction (`internal/hook`) with random shell-quoted
+  values as well as a table: hand-written cases miss ways to mix quoted and
+  unquoted parts in one word, or to nest the command in another shell's string.
+- `json.Marshal` writes `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`;
+  Python's `json.dumps` does not. To port a redaction test that nests text in
+  JSON, use `jsonText` in `redact_test.go`, or `=>` rows test different text.
 
 ## Traps
 
@@ -66,13 +76,24 @@ built on `net/http/httptest`. A test that needs the network or the real
   usually ahead. Before a redaction fix, read the plugin's `git log` for
   `redact.py`: the fix and its tests may be there to port. Check parity per
   pattern (for example `SUFFIXED.finditer` spans), not whole `redact()` output;
-  Go spans are bytes, Python's code points. Known difference: Go keeps a quoted
-  secret's closing quote outside `[REDACTED]`, the plugin redacts it.
+  Go spans are bytes, Python's code points. To get the plugin's side, fetch
+  `redact.py` with `gh api`, run it with `python3 -I` on a file of inputs, and
+  compare with a throwaway Go test in a scratch worktree. The comment at the
+  top of `redact.go` lists the accepted differences.
+- **Redaction has a time limit.** `Redact` runs inside `kemory hook capture`,
+  which gives up after 2 s by default (`hookDeadline` in
+  `internal/cli/hook.go`), and then the session is not stored. Time a new pass
+  on 1 MB of ordinary text and on 50 KB of repeated unclosed quotes.
 - **Porting Python lookarounds to RE2.** A `(?:^|[^a-z])` prefix plus `FindAll`
   is not `finditer`: check the previous rune in code and resume one rune past a
   rejected match start. A negative lookahead written as a reject-in-code check
   must exempt every optional token before it (`\\?`, `>?`), since Python
-  backtracks into each. See `suffixedSpans` and `authBasicSpans`.
+  backtracks into each. See `suffixedSpans` and `authBasicSpans`. Nested repeat
+  counts that multiply past 1000 fail to compile, though each alone is legal:
+  port a capped repeat such as `(?:\s|\\{1,32}[nrt]){0,256}` with `*` or `+`,
+  which Go matches in linear time.
+- **gofmt rewrites `''` in a doc comment** to a curly quote, which corrupts a
+  shell `'\''` there. Reword it, or put it in a comment inside the function.
 - **`kemory mcp serve` owns stdout** for JSON-RPC. Write diagnostics to stderr.
 - Commits and PR titles use Conventional Commits, for example
   `fix(login): report a stale issuer`.
