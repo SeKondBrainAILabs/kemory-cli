@@ -10,6 +10,7 @@ package hook
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,16 +24,21 @@ import (
 // 900dd20, its '=>' separator from commit 0bed736 and its PuTTY pass
 // (_redact_ppk) from commits f58c8c7 and 0bed736. Its redaction of JSON nested
 // inside JSON strings (DEEP_SECRET, DEEP_SUFFIXED, the escapes before sk- and
-// authorization, and the longer backslash runs) is from commit 1802ea1. Keep
-// the two in step.
+// authorization, and the longer backslash runs) is from commit 1802ea1. Its
+// AUTH_TOKEN pattern is from commit 9fb7855, its USER_FLAG pattern from commit
+// f18ae8e and its DEEP_USER_FLAG pattern from commit 1802ea1. Keep the two in
+// step.
 // Python's re engine and Go's RE2 differ in a few places, handled like this:
 //
 //   - RE2 has no lookbehind. STRIPE_KEY's "no lowercase letter right before"
 //     rule is a prefix group, and only the key's own group is redacted.
 //     AUTH_BASIC's lookbehind (no letter right before "authorization") is a
-//     check on the previous rune in authBasicSpans, its lookaheads are the
+//     check on the previous rune in authSpans, its lookaheads are the
 //     separator branch before "basic" and the shape check in
-//     basicCredentialShaped, and authBasicSpans scans the way finditer does.
+//     basicCredentialShaped, and authSpans scans the way finditer does.
+//     AUTH_TOKEN is handled like AUTH_BASIC, with its own shape check.
+//     USER_FLAG is cut at its lookarounds into a userFlag, which tries the
+//     pieces in the order Python does.
 //   - RE2 rejects repeat counts above 1000, nested counts multiplied, and a
 //     pattern that fails to compile panics at package init, which would break
 //     every kemory command. The plugin's private-key scan is capped at 16384
@@ -43,7 +49,7 @@ import (
 //     list the same characters as Python's, so a no-break or em space between
 //     a keyword and its value does not let the value through.
 //
-// Four accepted differences in output remain:
+// Five accepted differences in output remain:
 //
 //	(a) \b is ASCII in Go, so next to a non-ASCII letter the two disagree:
 //	    Go redacts more where such a letter sits right before sk- or a URL
@@ -53,6 +59,8 @@ import (
 //	    of Go and of Python is classed differently.
 //	(d) \d is ASCII in Go, so a Private-Lines count written in non-ASCII
 //	    digits is not a header.
+//	(e) The plugin stops 4096 characters into a -u password and leaves the
+//	    rest. RE2 refuses that count and needs no cap, so Go redacts it all.
 const (
 	// wsClass is the body of a character class equal to Python's \s.
 	wsClass = `\t\n\v\f\r\x1c-\x1f\x85\p{Z}`
@@ -205,6 +213,11 @@ var (
 var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsClass + `:/]{0,256}:` +
 	`([^` + wsClass + `/?#]{1,256})@`)
 
+// authHeader matches an Authorization header up to its scheme word. authBasic
+// and authToken share it, so both take the same spellings.
+const authHeader = `(?i)authorization` +
+	`(?:(?:\\{0,32}["']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["'][ \t]{0,16},)[ \t]{0,16}\\{0,32}["']?|[ \t]{1,16}\\{0,32}["'])`
+
 // authBasic matches the credential of an "Authorization: Basic <credential>"
 // header, which is base64 of user:password and so decodes to a plaintext
 // password. The header name is authorization in any case and any spelling that
@@ -220,10 +233,24 @@ var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsCla
 // starts with '$', '<' or '{' is a template placeholder ($CREDS,
 // <credentials>, {token}), not a credential. Match with authBasicSpans, not FindAll: it adds the letter
 // check and the shape check, which RE2 cannot express.
-var authBasic = regexp.MustCompile(`(?i)authorization` +
-	`(?:(?:\\{0,32}["']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["'][ \t]{0,16},)[ \t]{0,16}\\{0,32}["']?|[ \t]{1,16}\\{0,32}["'])` +
+var authBasic = regexp.MustCompile(authHeader +
 	`basic[ \t]{1,16}` +
 	`([^` + wsClass + `"'\\,;$<{][^` + wsClass + `"'\\,;]{5,511})`)
+
+// authToken matches the credential of an "Authorization: Token <credential>"
+// header (Django REST Framework, GitHub's classic tokens), as authBasic does
+// for Basic. Only group 1, the credential, is redacted. It has no upper bound,
+// since a cap would leave the tail of a long token in the text.
+var authToken = regexp.MustCompile(authHeader +
+	`token[ \t]{1,16}` +
+	`([^` + wsClass + `"'\\,;$<{][^` + wsClass + `"'\\,;]{5,})`)
+
+// tokenShape matches the text after "token " when it looks like a credential.
+// The rule is narrower than Basic's, because "token" starts ordinary sentences:
+// a digit, '=', a ':' with more after it, or a lowercase letter followed later
+// by an uppercase one, so "token expired:" and "token missing/invalid" stay.
+var tokenShape = regexp.MustCompile(`^(?:[^` + wsClass + `"'\\,;]{0,511}(?:[0-9=]|:[^` + wsClass + `"'\\,;])` +
+	`|[^` + wsClass + `"'\\,;a-z]{0,511}[a-z][^` + wsClass + `"'\\,;A-Z]{0,510}[A-Z])`)
 
 var (
 	// asciiLetter holds one letter, with Go's case folding: it matches U+017F
@@ -242,17 +269,23 @@ const basicRunes = 1023
 // escapeBytes is the length of the longest escape, \uXXXX.
 const escapeBytes = 6
 
-// authBasicSpans returns the credential span of each authBasic match, scanning
+// authBasicSpans returns the credential span of each Basic header.
+func authBasicSpans(text string) [][2]int {
+	return authSpans(authBasic, basicCredentialShaped, text)
+}
+
+// authSpans returns the credential span of each match of p, which is authBasic
+// or authToken, when shaped accepts the text from the credential on. It scans
 // the way Python's finditer does. After a kept match the scan resumes at its
 // end, so a credential that ends right before the next header does not hide it;
 // after a rejected one it resumes one character past the match start, so a
 // header inside the rejected match's credential is still found. FindAll cannot
 // do the second: it resumes at the end of every match, kept or not.
-func authBasicSpans(text string) [][2]int {
+func authSpans(p *regexp.Regexp, shaped func(string) bool, text string) [][2]int {
 	var spans [][2]int
 	pos := 0
 	for pos < len(text) {
-		m := authBasic.FindStringSubmatchIndex(text[pos:])
+		m := p.FindStringSubmatchIndex(text[pos:])
 		if m == nil {
 			break
 		}
@@ -263,7 +296,7 @@ func authBasicSpans(text string) [][2]int {
 		_, size := utf8.DecodeLastRuneInString(text[:start])
 		ownWord := size == 0 || !asciiLetter.MatchString(text[start-size:start]) ||
 			endsInEscape.MatchString(text[max(0, start-escapeBytes):start])
-		if ownWord && basicCredentialShaped(text[credStart:]) {
+		if ownWord && shaped(text[credStart:]) {
 			spans = append(spans, [2]int{credStart, credEnd})
 			pos += m[1]
 			continue
@@ -388,6 +421,141 @@ func suffixedSpans(p *regexp.Regexp, text string) [][2]int {
 	return spans
 }
 
+// A userFlag matches the password in a user:password argument of -u, -U, --user
+// or --proxy-user (curl and the like), on any command: aliases, $CURL and prose
+// leak it too. It is USER_FLAG in redact.py cut at its lookarounds, which RE2
+// lacks. The flag ends a short cluster (-sSu), takes spaces, '=' or list commas
+// before the value, or has it glued on (-uadmin:pw). Only the password is
+// redacted, so the flag and the user name stay readable.
+//
+// Left alone: uid:gid numbers, and in place of the password a '//' (URL) or a
+// reference ($(...), ${...}, a whole $UPPER_CASE, <name>, {name}). Any command's
+// -u counts, so the text after the first ':' also goes from harmless values such
+// as docker's -u node:node or rsync -avu host:/path. The plugin's limits apply,
+// and these still pass: a key as the user name with an empty password, an
+// all-digit pair, a password shaped like one of the references above or starting
+// with '//', unusual quoting or backslash escapes, other joins (a line break, a
+// space after '='), a value glued to a cluster, more than 8 letters before the u
+// and a user name over 256 characters.
+type userFlag struct {
+	// flags match a flag up to its value, which starts at the one empty group
+	// that matched: first a flag and a separator, then a glued value.
+	flags []*regexp.Regexp
+	// ids matches a uid:gid pair in place of the value.
+	ids *regexp.Regexp
+	// ref matches a URL or a reference in place of the password.
+	ref *regexp.Regexp
+	// values are the ways to quote the pair, in the order they are tried: head
+	// matches up to the ':' and password what follows, all of which goes.
+	values []userFlagValue
+}
+
+type userFlagValue struct{ head, password *regexp.Regexp }
+
+var (
+	plainUserFlag = newUserFlag(`\\`, `\\?`, `[`+wsClass+`]{0,16}`)
+	// deepUserFlag is plainUserFlag for JSON nested in JSON (see deepSep): up to
+	// 32 backslashes before the argument's quotes, and escaped line breaks in a
+	// list. Redact takes the union, so plainUserFlag's matches stay as they are.
+	deepUserFlag = newUserFlag(`\\{1,32}`, `\\{0,32}`, `(?:[`+wsClass+`]|\\{1,32}[nrt]){0,16}`)
+
+	// userFlagStart finds where a flag could start.
+	userFlagStart = regexp.MustCompile(`-(?:[A-Za-z0-9]{0,8}[uU]|-(?:proxy-)?user)`)
+	// wordOrDash holds one character that makes a flag the tail of a word.
+	wordOrDash = regexp.MustCompile(`^[` + wordClass + `-]$`)
+)
+
+// newUserFlag builds a userFlag. esc is the backslashes an escaped double quote
+// must have, opt the ones a quote may have, and gap the space after a comma in an
+// argument list.
+func newUserFlag(esc, opt, gap string) userFlag {
+	const argEnd = `(?:[` + wsClass + `"'` + "`" + `\\]|$)`
+	at := func(p string) *regexp.Regexp { return regexp.MustCompile(`^(?:` + p + `)`) }
+	return userFlag{
+		flags: []*regexp.Regexp{
+			// A quote glued to the flag must be followed by a user name
+			// character, or the closing quote of "-u" would read as an opening
+			// one and take the prose after it.
+			at(`(?:-[A-Za-z0-9]{0,8}[uU]|--(?:proxy-)?user)` +
+				`(?:(?:[ \t]{1,16}|=)()|` + opt + `["'][ \t]{0,16},` + gap + `()` + opt + `["']` +
+				`|()` + opt + `["'][` + wordClass + `$.@%+-])`),
+			at(`-[uU]()[A-Za-z0-9$:]`),
+		},
+		ids: at(opt + `["']?[0-9]{1,10}:[0-9]{1,10}` + argEnd),
+		ref: at(`//|` + opt + `["']?(?:\$[({]` +
+			`|(?:\$[A-Z_][A-Z0-9_]{0,63}|<[^<>` + wsClass + `]{1,64}>|\{[^{}` + wsClass + `]{1,64}\})` + argEnd + `)`),
+		values: []userFlagValue{
+			// user:password inside one pair of quotes.
+			{at(esc + `"[^":\n]{0,256}:`), at(`[^"\n]+`)},
+			{at(`"[^":\n]{0,256}:`), at(`(?:\\.|[^"\\\n])+`)},
+			{at(`\\?'[^':\n]{0,256}:`), at(`[^'\n]+`)},
+			// No quote around the pair; the user name, the password or both may
+			// have their own. The \"...\" form comes before \\. here, or \\.
+			// takes the opening \" and a JSON-escaped quoted password loses only
+			// its first word. The password's own \" keeps one backslash at any
+			// depth: \\. takes the others in pairs.
+			{
+				at(`(?:` + esc + `"[^":\n]{0,256}` + esc + `"|"[^":\n]{0,256}"|'[^':\n]{0,256}')?` +
+					`[^` + wsClass + `:"'` + "`" + `]{0,256}:`),
+				at(`(?:\\"[^"\n]+\\"|"(?:\\.|[^"\\\n])+"|'[^'\n]+'|\\.|[^` + wsClass + `"'` + "`" + `\\])+`),
+			},
+		},
+	}
+}
+
+// spans returns the span of each password, scanning the way Python's finditer
+// does: after a match at its end, after a rejected flag one byte past its start.
+func (f userFlag) spans(text string) [][2]int {
+	var spans [][2]int
+	pos := 0
+	for {
+		m := userFlagStart.FindStringIndex(text[pos:])
+		if m == nil {
+			return spans
+		}
+		start := pos + m[0]
+		pos = start + 1
+		// The flag must not be the tail of a longer word; it may follow an
+		// escaped line break or tab.
+		_, size := utf8.DecodeLastRuneInString(text[:start])
+		if size > 0 && wordOrDash.MatchString(text[start-size:start]) && !afterLineEscape(text[:start]) {
+			continue
+		}
+		if span, ok := f.match(text, start); ok {
+			spans = append(spans, span)
+			pos = span[1]
+		}
+	}
+}
+
+// match returns the span of the password when a flag starts at start.
+func (f userFlag) match(text string, start int) ([2]int, bool) {
+	for _, flag := range f.flags {
+		m := flag.FindStringSubmatchIndex(text[start:])
+		if m == nil {
+			continue
+		}
+		value := start + slices.Max(m[2:]) // the groups that did not match are -1
+		if f.ids.MatchString(text[value:]) {
+			continue
+		}
+		for _, v := range f.values {
+			head := v.head.FindStringIndex(text[value:])
+			if head == nil {
+				continue
+			}
+			at := value + head[1]
+			if f.ref.MatchString(text[at:]) {
+				continue
+			}
+			if p := v.password.FindStringIndex(text[at:]); p != nil {
+				return [2]int{at, at + p[1]}, true
+			}
+		}
+	}
+	return [2]int{}, false
+}
+
 const placeholder = "[REDACTED]"
 
 // Redact replaces credential-shaped substrings with a placeholder.
@@ -395,8 +563,9 @@ func Redact(text string) string {
 	// Private keys go first, as their own passes: BEGIN/END blocks, then PuTTY
 	// private lines. Then the union of the matches of secret, deepSecret, bearer
 	// and three vendor key patterns, the key group of skDashed and stripeKey,
-	// the password group of urlPassword, the credential group of authBasic, and
-	// the kept matches of suffixed and deepSuffixed. Overlapping spans merge into
+	// the password group of urlPassword, the credential groups of authBasic and
+	// authToken, the kept matches of suffixed and deepSuffixed, and the
+	// passwords of plainUserFlag and deepUserFlag. Overlapping spans merge into
 	// one placeholder.
 	text = redactPuTTY(redactKeyBlocks(text))
 	var spans [][2]int
@@ -411,8 +580,11 @@ func Redact(text string) string {
 		}
 	}
 	spans = append(spans, authBasicSpans(text)...)
+	spans = append(spans, authSpans(authToken, tokenShape.MatchString, text)...)
 	spans = append(spans, suffixedSpans(suffixed, text)...)
 	spans = append(spans, suffixedSpans(deepSuffixed, text)...)
+	spans = append(spans, plainUserFlag.spans(text)...)
+	spans = append(spans, deepUserFlag.spans(text)...)
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i][0] != spans[j][0] {
 			return spans[i][0] < spans[j][0]
