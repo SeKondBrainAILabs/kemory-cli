@@ -26,7 +26,9 @@ import (
 // inside JSON strings (DEEP_SECRET, DEEP_SUFFIXED, the escapes before sk- and
 // authorization, and the longer backslash runs) is from commit 1802ea1. Its
 // AUTH_TOKEN pattern is from commit 9fb7855, its USER_FLAG pattern from commit
-// f18ae8e and its DEEP_USER_FLAG pattern from commit 1802ea1. Keep the two in
+// f18ae8e and its DEEP_USER_FLAG pattern from commit 1802ea1. Its DECLARED and
+// SUFFIXED_DECLARED patterns and the ':=' of its AUTH_HEADER are from commit
+// 16c48e6, whose passphrase and PASS patterns are not ported. Keep the two in
 // step.
 // Python's re engine and Go's RE2 differ in a few places, handled like this:
 //
@@ -38,7 +40,8 @@ import (
 //     basicCredentialShaped, and authSpans scans the way finditer does.
 //     AUTH_TOKEN is handled like AUTH_BASIC, with its own shape check.
 //     USER_FLAG is cut at its lookarounds into a userFlag, which tries the
-//     pieces in the order Python does.
+//     pieces in the order Python does. DECLARED's lookarounds around an opening
+//     backtick are the two backtick branches of declaredTail.
 //   - RE2 rejects repeat counts above 1000, nested counts multiplied, and a
 //     pattern that fails to compile panics at package init, which would break
 //     every kemory command. The plugin's private-key scan is capped at 16384
@@ -49,7 +52,7 @@ import (
 //     list the same characters as Python's, so a no-break or em space between
 //     a keyword and its value does not let the value through.
 //
-// Five accepted differences in output remain:
+// Six accepted differences in output remain:
 //
 //	(a) \b is ASCII in Go, so next to a non-ASCII letter the two disagree:
 //	    Go redacts more where such a letter sits right before sk- or a URL
@@ -61,6 +64,9 @@ import (
 //	    digits is not a header.
 //	(e) The plugin stops 4096 characters into a -u password and leaves the
 //	    rest. RE2 refuses that count and needs no cap, so Go redacts it all.
+//	(f) For digits with a space before and after inside a conversion
+//	    (TOKEN_X := []byte( 123456 )), the plugin stops at the '(' and leaves
+//	    the digits; Go redacts them.
 const (
 	// wsClass is the body of a character class equal to Python's \s.
 	wsClass = `\t\n\v\f\r\x1c-\x1f\x85\p{Z}`
@@ -79,8 +85,11 @@ const (
 // patterns, unioned in Redact: widened inside secret, the separator let an
 // escaped name earlier on a line swallow a later password= and leak its value.
 const (
-	deepWS  = `(?:[` + wsClass + `]|\\+[nrt])*`
-	deepSep = `\\{0,32}["']?` + deepWS + `[:=]>?` + deepWS + `\\{0,32}`
+	deepWS = `(?:[` + wsClass + `]|\\+[nrt])*`
+	// deepNameEnd is what may sit between a name and its separator: the name's
+	// closing quote, escaped or not, and whitespace.
+	deepNameEnd = `\\{0,32}["']?` + deepWS
+	deepSep     = deepNameEnd + `[:=]>?` + deepWS + `\\{0,32}`
 )
 
 // secretKeyword is the names that secret and deepSecret look for.
@@ -96,10 +105,10 @@ const secretKeyword = `(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?to
 // SECRET...KEY (up to 24 characters between, so AWS_SECRET_ACCESS_KEY),
 // PRIVATE_KEY, ACCESS_KEY and ACCOUNT_KEY. `secret` alone still needs the
 // assignment, so "the secret key is stored in vault" is prose. The assignment
-// is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat comma). A
-// JavaScript arrow function whose parameter is a keyword (`token => token.trim()`)
-// is redacted too: a missed password is worse. A quoted value runs to its
-// closing quote, spaces included (a passphrase), and the closing quote is
+// is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat comma); Go's ':='
+// is left to declared. A JavaScript arrow function whose parameter is a
+// keyword (`token => token.trim()`) is redacted too: a missed password is
+// worse. A quoted value runs to its closing quote, spaces included (a passphrase), and the closing quote is
 // redacted with it, as in redact.py; an unquoted one stops at whitespace.
 var secret = regexp.MustCompile(`(?i)(` + secretKeyword + `\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*(?:\\?"[^"\n]{6,256}"|\\?'[^'\n]{6,256}'|\\?["']?[^` + wsClass + `"',;}]{6,})` +
 	`|sk-[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}` +
@@ -214,9 +223,10 @@ var urlPassword = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{0,31}://[^` + wsCla
 	`([^` + wsClass + `/?#]{1,256})@`)
 
 // authHeader matches an Authorization header up to its scheme word. authBasic
-// and authToken share it, so both take the same spellings.
+// and authToken share it, so both take the same spellings. Go's ':=' needs no
+// pattern of its own here, since only the credential is redacted.
 const authHeader = `(?i)authorization` +
-	`(?:(?:\\{0,32}["']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["'][ \t]{0,16},)[ \t]{0,16}\\{0,32}["']?|[ \t]{1,16}\\{0,32}["'])`
+	`(?:(?:\\{0,32}["']?\]?[ \t]{0,16}(?::=|[:=]>?)|\\{0,32}["'][ \t]{0,16},)[ \t]{0,16}\\{0,32}["']?|[ \t]{1,16}\\{0,32}["'])`
 
 // authBasic matches the credential of an "Authorization: Basic <credential>"
 // header, which is base64 of user:password and so decodes to a plaintext
@@ -224,7 +234,7 @@ const authHeader = `(?i)authorization` +
 // ends in it (Proxy-Authorization, HTTP_AUTHORIZATION), also right after an
 // escape (see afterEscape). A quote may have up to 32 backslashes before it
 // (JSON nested in JSON, see deepSep). The name may be separated
-// from the scheme by ':', '=' or '=>', with quotes, JSON escapes and a
+// from the scheme by ':', '=', '=>' or ':=', with quotes, JSON escapes and a
 // closing ']' between (a header map, setRequestProperty("N", "Basic ..."),
 // proxy_set_header N "Basic ..."). Only group 1, the credential, is redacted,
 // so the name and the scheme stay readable. It is its own pattern, unioned in
@@ -341,7 +351,8 @@ func basicCredentialShaped(s string) bool {
 // secret misses because only "_" "-" and letters-then-separator may follow its
 // keyword. It mirrors SUFFIXED in redact.py (kemory-plugin commit f91cb31, with
 // the '=>' separator of commit 0bed736); deepSuffixed is the same with the
-// nested-JSON separator, deepSep. Each is its own pattern, unioned in
+// nested-JSON separator, deepSep, and suffixedDeclared the same for Go's ':='
+// (see declaredTail). Each is its own pattern, unioned in
 // Redact, and not a branch of secret: secret is case-insensitive, and the
 // plugin keeps token_count: 123456 and db_password_prod=... as config. The
 // keywords and the suffix are therefore upper-case only, with no (?i).
@@ -354,8 +365,9 @@ func basicCredentialShaped(s string) bool {
 // when the digits follow them, so TOKEN_X=\123456 and TOKEN_COUNT=>123456 are
 // redacted there: the rejection does not apply when the byte before the value
 // is '\' or '>'. deepSep backtracks into an escaped line break the same way, so
-// the rejection does not apply after \n, \r or \t either. After a rejection the
-// scan resumes one character past the match start, as finditer does.
+// the rejection does not apply after \n, \r or \t either. Digits inside a
+// conversion (suffixedDeclared) are not rejected. After a rejection the scan
+// resumes one character past the match start, as finditer does.
 const (
 	suffixedSuffix = `(?:[0-9]{1,4}(?:_[A-Z0-9]{1,16}){0,6}|(?:_[A-Z0-9]{1,16}){1,6})`
 	suffixedSep    = `\\?["']?[` + wsClass + `]*[:=]>?[` + wsClass + `]*\\?`
@@ -363,17 +375,63 @@ const (
 )
 
 var (
-	suffixed     = suffixedPattern(suffixedSep)
-	deepSuffixed = suffixedPattern(deepSep)
+	suffixed     = suffixedPattern(suffixedSep + `(` + suffixedValue + `)`)
+	deepSuffixed = suffixedPattern(deepSep + `(` + suffixedValue + `)`)
 )
 
-// suffixedPattern builds the suffixed-name pattern around a separator.
-func suffixedPattern(sep string) *regexp.Regexp {
-	return regexp.MustCompile(`(API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)` + suffixedSuffix + sep +
-		`(` + suffixedValue + `)` +
-		`|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)` + suffixedSuffix + sep +
-		`(?:` + suffixedValue + `)`)
+// suffixedPattern builds a suffixed-name pattern from tail, which matches what
+// follows the suffix: the separator and the value. The first group in tail must
+// be the value, which makes it group 2 of the TOKEN branch.
+func suffixedPattern(tail string) *regexp.Regexp {
+	return regexp.MustCompile(`(API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)` + suffixedSuffix + tail +
+		`|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)` + suffixedSuffix + tail)
 }
+
+// Go's short variable declaration, name := value. declared and suffixedDeclared
+// are their own patterns, unioned in Redact, because ':=' added to the
+// separators above loses redactions: in token := &oauth2.Token{AccessToken: "..."}
+// the match would start at the outer name, take 'AccessToken:' and leave the
+// value. One set covers plain text and JSON nested in JSON (see deepSep).
+//
+// The value may sit inside a []byte(...), [N]byte(...), []rune(...) or
+// string(...) conversion, two deep. A one-line backtick string goes whole when
+// its opening backtick follows whitespace or '(', or is followed by a character
+// that starts a value (password:=`x y`). That keeps out the Markdown
+// `token :=`, then `x`, where the backtick after ':=' closes a code span.
+//
+// Still not covered after ':=' (the plugin leaks all of these too). Some come
+// back as [REDACTED] with secret text still beside it:
+//   - a literal that is not directly after ':=' or inside one of those
+//     conversions: in any other call or in parentheses (aws.String("..."),
+//     ("...")), in a composite literal ([]string{"..."}, and the byte literal
+//     []byte{0x68, 0x75, ...}, which keeps every byte after the first), or
+//     after a '+';
+//   - several names at once (user, password := "a", "b");
+//   - a backtick string over several lines or over 256 characters;
+//   - a backtick string right after ':=', or after an escaped \n or \t in JSON,
+//     that starts with a character outside [wordClass$@#%&^+=~], such as
+//     ! * ( . - or /, and holds a space, comma, quote, ; or }:
+//     password:=`!<value> x,y tail` gives [REDACTED] x,y tail`;
+//   - a second declaration right after a bare one (token :=, line break,
+//     password := "..."): the first match takes the word password as its value.
+const (
+	goConversion = `(?:\[[0-9]{0,8}\](?:byte|rune)|string)\(`
+	// declaredTail matches what follows the name. Its one group is a quoted or
+	// bare value; a backtick string is in no group.
+	declaredTail = deepNameEnd + `:=` +
+		// A backtick string after whitespace or '('.
+		`(?:(?:` + deepWS + `[` + wsClass + `]` +
+		`|` + deepWS + `\\{0,32}(?:` + goConversion + deepWS + `)?` + goConversion + `(?:` + deepWS + `[` + wsClass + `])?)` +
+		"`[^`\\n]{6,256}`" +
+		// Or one that starts like a value, or any other value.
+		`|` + deepWS + `\\{0,32}(?:(?:` + goConversion + deepWS + `){1,2}\\{0,32})?` +
+		"(?:`[" + wordClass + "$@#%&^+=~][^`\\n]{5,255}`|(" + suffixedValue + ")))"
+)
+
+var (
+	declared         = regexp.MustCompile(`(?i)` + secretKeyword + declaredTail)
+	suffixedDeclared = suffixedPattern(declaredTail)
+)
 
 // digitsOnly reports whether s is 1-64 ASCII digits and nothing else.
 func digitsOnly(s string) bool {
@@ -394,10 +452,10 @@ func afterLineEscape(s string) bool {
 	return n >= 2 && s[n-2] == '\\' && strings.IndexByte("nrt", s[n-1]) >= 0
 }
 
-// suffixedSpans returns the span of each kept match of p, which is suffixed or
-// deepSuffixed, scanning the way Python's finditer does: after a kept match at
-// its end, after a rejected one one byte past its start. FindAll cannot do the
-// second.
+// suffixedSpans returns the span of each kept match of p, which is suffixed,
+// deepSuffixed or suffixedDeclared, scanning the way Python's finditer does:
+// after a kept match at its end, after a rejected one one byte past its start.
+// FindAll cannot do the second.
 func suffixedSpans(p *regexp.Regexp, text string) [][2]int {
 	var spans [][2]int
 	pos := 0
@@ -407,10 +465,12 @@ func suffixedSpans(p *regexp.Regexp, text string) [][2]int {
 			break
 		}
 		start, end := pos+m[0], pos+m[1]
-		if m[2] >= 0 {
+		// Group 2 is a TOKEN name's value, unset for a backtick string.
+		if m[4] >= 0 {
 			valStart := pos + m[4]
-			if digitsOnly(text[valStart:pos+m[5]]) && text[valStart-1] != '\\' && text[valStart-1] != '>' &&
-				!afterLineEscape(text[:valStart]) {
+			// A '(' between the name and the value opens a conversion.
+			if digitsOnly(text[valStart:pos+m[5]]) && !strings.Contains(text[start:valStart], "(") &&
+				text[valStart-1] != '\\' && text[valStart-1] != '>' && !afterLineEscape(text[:valStart]) {
 				pos = start + 1
 				continue
 			}
@@ -561,15 +621,15 @@ const placeholder = "[REDACTED]"
 // Redact replaces credential-shaped substrings with a placeholder.
 func Redact(text string) string {
 	// Private keys go first, as their own passes: BEGIN/END blocks, then PuTTY
-	// private lines. Then the union of the matches of secret, deepSecret, bearer
-	// and three vendor key patterns, the key group of skDashed and stripeKey,
-	// the password group of urlPassword, the credential groups of authBasic and
-	// authToken, the kept matches of suffixed and deepSuffixed, and the
-	// passwords of plainUserFlag and deepUserFlag. Overlapping spans merge into
-	// one placeholder.
+	// private lines. Then the union of the matches of secret, deepSecret,
+	// declared, bearer and three vendor key patterns, the key group of skDashed
+	// and stripeKey, the password group of urlPassword, the credential groups of
+	// authBasic and authToken, the kept matches of suffixed, deepSuffixed and
+	// suffixedDeclared, and the passwords of plainUserFlag and deepUserFlag.
+	// Overlapping spans merge into one placeholder.
 	text = redactPuTTY(redactKeyBlocks(text))
 	var spans [][2]int
-	for _, p := range []*regexp.Regexp{secret, deepSecret, bearer, githubPAT, googleAPIKey, gitlabPAT} {
+	for _, p := range []*regexp.Regexp{secret, deepSecret, declared, bearer, githubPAT, googleAPIKey, gitlabPAT} {
 		for _, m := range p.FindAllStringIndex(text, -1) {
 			spans = append(spans, [2]int{m[0], m[1]})
 		}
@@ -583,6 +643,7 @@ func Redact(text string) string {
 	spans = append(spans, authSpans(authToken, tokenShape.MatchString, text)...)
 	spans = append(spans, suffixedSpans(suffixed, text)...)
 	spans = append(spans, suffixedSpans(deepSuffixed, text)...)
+	spans = append(spans, suffixedSpans(suffixedDeclared, text)...)
 	spans = append(spans, plainUserFlag.spans(text)...)
 	spans = append(spans, deepUserFlag.spans(text)...)
 	sort.Slice(spans, func(i, j int) bool {

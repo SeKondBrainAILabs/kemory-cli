@@ -12,7 +12,8 @@ import (
 // (test/test_hooks.py in kemory-plugin at commit d7f8e2da, plus the BEARER
 // cases from commit 9751203c, the quoted-value cases from commit 900dd20, the
 // Authorization: Token cases from commit 9fb7855, the -u and --user cases from
-// commit f18ae8e and their nested-JSON cases from commit 1802ea1), so a change
+// commit f18ae8e, their nested-JSON cases from commit 1802ea1 and the Go ':='
+// cases from commit 16c48e6 without its passphrase and PASS names), so a change
 // to one copy of the patterns that the other does not follow fails here.
 // Credential shaped values are built by concatenation, so the source holds no
 // complete key literal.
@@ -1447,6 +1448,168 @@ func TestRedactKeepsAuthorizationTokenProse(t *testing.T) {
 		"Authorization: Token\n" + hexToken,
 		"xauthorization: token " + hexToken,
 		`req.Header.Set("Authorization", "Token "+tok)`,
+	} {
+		t.Run(in, func(t *testing.T) { wantExact(t, in, in) })
+	}
+}
+
+// Fake values, built by concatenation so the source holds no complete literal.
+var (
+	goDeclValue = "Tr0ub4dor-" + "and-3-horses"
+	goDeclBasic = "dXNlcjpw" + "YXNzd29yZDEyMw=="
+	goDeclToken = "9944b09199c6" + "2bcf9418ad84"
+)
+
+// A Go short variable declaration separates the name from the value with ':='.
+func TestRedactRemovesGoDeclarationValues(t *testing.T) {
+	for _, c := range []struct{ name, in, value string }{
+		{"password", `password := "` + goDeclValue + `"`, goDeclValue},
+		{"token", `token := "` + goDeclValue + `"`, goDeclValue},
+		{"no spaces", `password:="` + goDeclValue + `"`, goDeclValue},
+		{"byte slice", `secret := []byte("` + goDeclValue + `")`, goDeclValue},
+		{"suffixed name", `DB_PASSWORD_PROD := "` + goDeclValue + `"`, goDeclValue},
+		{"nested JSON", `{"text":"password := \"` + goDeclValue + `\""}`, goDeclValue},
+		{"authorization basic", `authorization := "Basic ` + goDeclBasic + `"`, goDeclBasic},
+		{"authorization token", `authorization := "Token ` + goDeclToken + `"`, goDeclToken},
+	} {
+		t.Run(c.name, func(t *testing.T) { wantRedacted(t, c.in, c.value) })
+	}
+}
+
+// The value nested in a composite literal is redacted today and must stay so.
+func TestRedactKeepsRemovingValuesNestedInAGoDeclaration(t *testing.T) {
+	wantRedacted(t, `token := &oauth2.Token{AccessToken: "`+goDeclValue+`"}`, goDeclValue)
+}
+
+// The same names with '=' are redacted, so only the separator differs.
+func TestRedactRemovesGoAssignmentValues(t *testing.T) {
+	wantRedacted(t, `password = "`+goDeclValue+`"`, goDeclValue)
+	wantRedacted(t, `DB_PASSWORD_PROD = "`+goDeclValue+`"`, goDeclValue)
+	wantRedacted(t, `authorization = "Basic `+goDeclBasic+`"`, goDeclBasic)
+	wantRedacted(t, `authorization = "Token `+goDeclToken+`"`, goDeclToken)
+}
+
+// A conversion goes with the literal inside it, a one-line backtick string goes
+// whole from 6 characters on, and an Authorization header keeps its name and
+// scheme.
+func TestRedactGoDeclarationExactOutput(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`secret := []byte("` + goDeclValue + `")`, "[REDACTED])"},
+		{`secret := [32]byte([]byte("` + goDeclValue + `"))`, "[REDACTED]))"},
+		{`secret := []rune("` + goDeclValue + `")`, "[REDACTED])"},
+		{`password := string("` + goDeclValue + `")`, "[REDACTED])"},
+		{`DB_PASSWORD_PROD := []byte("` + goDeclValue + `")`, "DB_[REDACTED])"},
+		{"jwtSecret := []byte(`" + goDeclValue + "`)", "jwt[REDACTED])"},
+		{`password := "correct horse ` + `battery"`, "[REDACTED]"},
+		{"password := `the quick brown fox`", "[REDACTED]"},
+		{"password := `a\"b;c}d,e f`", "[REDACTED]"},
+		{"password:=`$ecret pass,word`", "[REDACTED]"},
+		{"secret := []byte(`Tr0ub4dor," + "and-3-xyz`)", "[REDACTED])"},
+		{"password := `the quick brown fox` + suffix", "[REDACTED] + suffix"},
+		{`password := "abc` + `123"`, "[REDACTED]"},
+		{`password := "abc12"`, `password := "abc12"`},
+		{"password := `ab cde`", "[REDACTED]"},
+		{"password := `ab cd`", "password := `ab cd`"},
+		{`authorization := "Basic ` + goDeclBasic + `"`, `authorization := "Basic [REDACTED]"`},
+		{`authorization := "Token ` + goDeclToken + `"`, `authorization := "Token [REDACTED]"`},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantExact(t, c.in, c.want) })
+	}
+}
+
+// Every keyword name in lower and upper case, and every upper-case suffixed
+// name, before ':=' with a quoted value and a backtick string.
+func TestRedactRemovesEveryKeywordAfterAGoDeclaration(t *testing.T) {
+	var names []string
+	for _, name := range []string{
+		"api_key", "apikey", "api-key", "api_token", "access_token", "accessToken",
+		"auth_token", "token", "secret_access_key", "private_key", "access_key",
+		"account_key", "secret", "password", "passwd", "pwd",
+	} {
+		names = append(names, name, strings.ToUpper(name))
+	}
+	names = append(names,
+		"API_KEY_X", "APIKEY_X", "API_TOKEN_X", "ACCESS_TOKEN_X", "AUTH_TOKEN_X", "TOKEN_X",
+		"SECRET_X", "PRIVATE_KEY_X", "ACCESS_KEY_X", "ACCOUNT_KEY_X", "PASSWORD_X", "PASSWD_X",
+		"PWD_X", "PASSWORD2",
+	)
+	for _, name := range names {
+		for _, in := range []string{
+			name + ` := "value` + `abc123"`,
+			name + `:="value` + `abc123"`,
+			name + " := `value," + "abc 123`",
+			name + ":=`value," + "abc 123`",
+		} {
+			t.Run(in, func(t *testing.T) { wantExact(t, in, "[REDACTED]") })
+		}
+	}
+}
+
+// Each declaration after a line break in a JSON string, wrapped up to 4 more
+// times.
+func TestRedactRemovesGoDeclarationsInNestedJSON(t *testing.T) {
+	type object = map[string]string
+	for _, c := range []struct{ name, in, gone string }{
+		{"password", `password := "` + goDeclValue + `"`, goDeclValue},
+		{"byte slice", `secret := []byte("` + goDeclValue + `")`, goDeclValue},
+		{"suffixed name", `DB_PASSWORD_PROD := []byte("` + goDeclValue + `")`, goDeclValue},
+		{"backtick string", "password := `the quick brown fox`", "quick brown fox"},
+		{"backtick string on the next line", "secret := []byte(\n\t`the quick brown fox`)", "quick brown fox"},
+		{"authorization basic", `authorization := "Basic ` + goDeclBasic + `"`, goDeclBasic},
+	} {
+		text := jsonText(t, object{"msg": "log\n" + c.in})
+		for depth := range 5 {
+			t.Run(fmt.Sprintf("%s depth %d", c.name, depth), func(t *testing.T) {
+				wantRedacted(t, text, c.gone)
+			})
+			text = jsonText(t, object{"msg": text})
+		}
+	}
+}
+
+// Digits alone after an upper-case TOKEN name are a count, as with '='. In
+// quotes or inside a conversion they are not.
+func TestRedactGoDeclarationDigitRule(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"TOKEN_COUNT := 123456", "TOKEN_COUNT := 123456"},
+		// With no spaces the ':' patterns take "=123456" as the value, so this
+		// is redacted with or without the ':=' patterns, and stays so.
+		{"TOKEN_COUNT:=123456", "[REDACTED]"},
+		{`TOKEN_X := "123456"`, "[REDACTED]"},
+		{"TOKEN_X := string(123456 )", "[REDACTED] )"},
+		{"DB_PASSWORD_PROD := 12345678", "DB_[REDACTED]"},
+	} {
+		t.Run(c.in, func(t *testing.T) { wantExact(t, c.in, c.want) })
+	}
+}
+
+// A name before ':=' must not take the inner name as its value and leave the
+// secret behind it.
+func TestRedactGoDeclarationDoesNotHideTheSecretInItsValue(t *testing.T) {
+	for _, in := range []string{
+		`token := &oauth2.Token{AccessToken: "` + goDeclValue + `"}`,
+		`token := login(password="` + goDeclValue + `")`,
+		`secret := Config{Password: "` + goDeclValue + `"}`,
+		`TOKEN_RO := fetch(DB_PASSWORD_PROD="` + goDeclValue + `")`,
+		`secret := []byte(cfg{Password: "` + goDeclValue + `"})`,
+		"token := `x password=\"" + goDeclValue + `"`,
+		"token := `x password=\"" + goDeclValue + "\"`",
+	} {
+		t.Run(in, func(t *testing.T) { wantRedacted(t, in, goDeclValue) })
+	}
+}
+
+// Counts, empty and nil values, calls and Markdown that mentions ':=' hold no
+// secret. In the Markdown the backtick after ':=' closes a code span.
+func TestRedactKeepsGoDeclarationsWithoutASecret(t *testing.T) {
+	for _, in := range []string{
+		"token_count := 123456",
+		`token := ""`,
+		"token := nil",
+		"token, err := client.Token(ctx)",
+		"use `token :=`, then `x` here",
+		"use `token:=` and then `x` here",
+		"**`token :=`** then `x` here",
 	} {
 		t.Run(in, func(t *testing.T) { wantExact(t, in, in) })
 	}
